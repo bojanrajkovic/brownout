@@ -52,6 +52,7 @@ pedantic = { level = "warn", priority = -1 }
 [dev-dependencies]
 insta = { version = "1.49.0", features = ["json"] }
 opentelemetry_sdk = { version = "0.33.1", features = ["testing"] }
+proptest = "1.12.0"
 rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "pem", "ring"] }
 serde_json = "1.0.157"
 tempfile = "3.27.0"

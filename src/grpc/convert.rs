@@ -548,4 +548,94 @@ mod tests {
             Err(ConvertError::Missing("RunCommandRequest.battery_test"))
         );
     }
+
+    mod properties {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        fn ups_state() -> impl Strategy<Value = UpsState> {
+            let amount = || prop::option::of(0.0..1e6f64);
+            let volts = || amount().prop_map(|volts| volts.map(|volts| Volts::new(volts).unwrap()));
+            let watts = || amount().prop_map(|watts| watts.map(|watts| Watts::new(watts).unwrap()));
+            let status = (
+                prop_oneof![
+                    Just(PowerSource::Mains),
+                    Just(PowerSource::Battery),
+                    Just(PowerSource::Bypass),
+                ],
+                prop_oneof![
+                    Just(ChargeState::Charging),
+                    Just(ChargeState::Discharging),
+                    Just(ChargeState::Resting),
+                ],
+                any::<bool>(),
+                (0..4u8).prop_map(Alarms::from_bits_truncate),
+                prop::option::of(prop_oneof![
+                    Just(SelfTestResult::Passed),
+                    Just(SelfTestResult::Warning),
+                    Just(SelfTestResult::Failed),
+                    Just(SelfTestResult::Aborted),
+                    Just(SelfTestResult::InProgress),
+                    Just(SelfTestResult::NotRun),
+                ]),
+                prop::option::of(any::<bool>()),
+            );
+            let battery = (
+                prop::option::of(0.0..=100.0f64),
+                prop::option::of((0..1_000_000u64, 0..1_000_000_000u32)),
+                volts(),
+            );
+            let power = (amount(), watts(), prop::option::of(any::<bool>()), watts());
+            let voltages = (volts(), volts(), volts(), volts());
+
+            (status, battery, power, voltages).prop_map(|(status, battery, power, voltages)| {
+                let (power_source, charge_state, ups_low_battery, alarms, self_test, beeper) =
+                    status;
+                let (charge, runtime, battery_voltage) = battery;
+                let (load, real_power, is_measured, nominal_real_power) = power;
+                let (input_voltage, output_voltage, low_transfer_voltage, high_transfer_voltage) =
+                    voltages;
+
+                UpsState {
+                    power_source,
+                    charge_state,
+                    ups_low_battery,
+                    alarms,
+                    battery_charge: charge.map(|charge| Percent::new(charge).unwrap()),
+                    runtime: runtime.map(|(seconds, nanos)| Duration::new(seconds, nanos)),
+                    battery_voltage,
+                    load: load.map(|load| Load::new(load).unwrap()),
+                    real_power: real_power
+                        .zip(is_measured)
+                        .map(|(watts, is_measured)| RealPower {
+                            watts,
+                            source: if is_measured {
+                                RealPowerSource::Measured
+                            } else {
+                                RealPowerSource::Estimated
+                            },
+                        }),
+                    nominal_real_power,
+                    input_voltage,
+                    output_voltage,
+                    low_transfer_voltage,
+                    high_transfer_voltage,
+                    self_test_result: self_test,
+                    beeper_enabled: beeper,
+                }
+            })
+        }
+
+        proptest! {
+            #[test]
+            fn a_ups_state_is_unchanged_after_conversion_to_its_grpc_message_and_back(
+                state in ups_state(),
+            ) {
+                let wire = proto::UpsState::from(&state);
+
+                prop_assert_eq!(UpsState::try_from(wire), Ok(state));
+            }
+        }
+    }
 }

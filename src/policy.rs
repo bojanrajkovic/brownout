@@ -801,4 +801,252 @@ mod tests {
             Ok(())
         );
     }
+
+    /// Checks the machine against a small model of the shutdown rules, over generated sequences
+    /// of events.
+    mod properties {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        #[derive(Debug, Clone)]
+        enum Step {
+            /// A reading from a UPS on battery or on mains, with an optional runtime in seconds.
+            Live {
+                on_battery: bool,
+                runtime: Option<u64>,
+            },
+            /// A lost UPS whose last reading was on battery or on mains. `last_on_battery` is
+            /// `None` when the UPS was lost before its first reading.
+            Lost {
+                last_on_battery: Option<bool>,
+            },
+            Tick,
+            Joined(ClientId),
+            Left(ClientId),
+        }
+
+        impl Step {
+            fn event(&self) -> Event {
+                let source = |on_battery| {
+                    if on_battery {
+                        PowerSource::Battery
+                    } else {
+                        PowerSource::Mains
+                    }
+                };
+
+                match *self {
+                    Self::Live {
+                        on_battery,
+                        runtime,
+                    } => Event::Reading(Box::new(Reading::Live(snapshot(
+                        source(on_battery),
+                        runtime,
+                    )))),
+                    Self::Lost { last_on_battery } => Event::Reading(Box::new(Reading::Lost {
+                        since: SystemTime::UNIX_EPOCH,
+                        last: last_on_battery.map(|on_battery| snapshot(source(on_battery), None)),
+                    })),
+                    Self::Tick => Event::Tick,
+                    Self::Joined(client) => Event::ClientJoined(client),
+                    Self::Left(client) => Event::ClientLeft(client),
+                }
+            }
+        }
+
+        /// Generates one step. The UPS is on battery in most readings, and three clients join and
+        /// leave. A runtime is 100 or 400 seconds, one on each side of the policy's 300-second
+        /// threshold.
+        fn step() -> impl Strategy<Value = Step> {
+            let on_battery = || prop::bool::weighted(0.85);
+            let runtime = prop::option::weighted(0.8, prop_oneof![Just(100u64), Just(400)]);
+            let client = || (0..3u64).prop_map(ClientId);
+
+            prop_oneof![
+                5 => (on_battery(), runtime).prop_map(|(on_battery, runtime)| Step::Live {
+                    on_battery,
+                    runtime
+                }),
+                2 => prop::option::of(on_battery())
+                    .prop_map(|last_on_battery| Step::Lost { last_on_battery }),
+                2 => Just(Step::Tick),
+                1 => client().prop_map(Step::Joined),
+                1 => client().prop_map(Step::Left),
+            ]
+        }
+
+        /// Generates a sequence of steps, each with the seconds that pass before it. The gaps are
+        /// shorter than the policy's timers, so a sequence reaches every state.
+        fn steps() -> impl Strategy<Value = Vec<(u64, Step)>> {
+            prop::collection::vec((0..25u64, step()), 0..80)
+        }
+
+        /// Tracks the inputs to the shutdown triggers from the events so far. It models the
+        /// machine only until a shutdown starts.
+        #[derive(Default)]
+        struct Model {
+            on_battery_since: Option<Instant>,
+            lost_since: Option<Instant>,
+            low_runtime_readings: u8,
+            clients: BTreeSet<ClientId>,
+        }
+
+        impl Model {
+            fn apply(&mut self, step: &Step, now: Instant) {
+                let known_source = match *step {
+                    Step::Live { on_battery, .. } => Some(on_battery),
+                    Step::Lost { last_on_battery } => last_on_battery,
+                    Step::Tick => return,
+                    Step::Joined(client) => {
+                        self.clients.insert(client);
+                        return;
+                    }
+                    Step::Left(client) => {
+                        self.clients.remove(&client);
+                        return;
+                    }
+                };
+                match known_source {
+                    Some(true) => {
+                        self.on_battery_since.get_or_insert(now);
+                    }
+                    Some(false) => {
+                        *self = Self {
+                            clients: std::mem::take(&mut self.clients),
+                            ..Self::default()
+                        }
+                    }
+                    None => {}
+                }
+                if self.on_battery_since.is_none() {
+                    return;
+                }
+                if let Step::Live { runtime, .. } = *step {
+                    self.lost_since = None;
+                    match runtime {
+                        Some(runtime) if runtime < 300 => self.low_runtime_readings += 1,
+                        Some(_) => self.low_runtime_readings = 0,
+                        None => {}
+                    }
+                } else {
+                    self.lost_since.get_or_insert(now);
+                    self.low_runtime_readings = 0;
+                }
+            }
+
+            /// Returns the triggers that are due.
+            fn due(&self, now: Instant) -> Vec<Trigger> {
+                let elapsed = |since: Option<Instant>, limit| {
+                    since.is_some_and(|since| now.duration_since(since) >= secs(limit))
+                };
+                let mut due = Vec::new();
+                if elapsed(self.on_battery_since, 120) {
+                    due.push(Trigger::OnBatteryFor);
+                }
+                if self.low_runtime_readings >= 3 {
+                    due.push(Trigger::RuntimeBelow);
+                }
+                if elapsed(self.lost_since, 30) {
+                    due.push(Trigger::LostOnBattery);
+                }
+
+                due
+            }
+        }
+
+        fn orders(actions: &[Action]) -> Vec<ClientId> {
+            actions
+                .iter()
+                .filter_map(|action| match action {
+                    Action::OrderShutdown(client) => Some(*client),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        proptest! {
+            #[test]
+            fn a_shutdown_starts_exactly_when_a_trigger_is_due(steps in steps()) {
+                let mut machine = Machine::new(policy());
+                let mut model = Model::default();
+                let mut now = Instant::now();
+
+                for (gap, step) in steps {
+                    now += secs(gap);
+                    model.apply(&step, now);
+                    let actions = machine.handle(step.event(), now);
+
+                    let due = model.due(now);
+                    let started = actions.iter().find_map(|action| match action {
+                        Action::StateChanged {
+                            state: State::ShuttingDown,
+                            trigger,
+                        } => Some(trigger.unwrap()),
+                        _ => None,
+                    });
+                    if let Some(trigger) = started {
+                        prop_assert!(due.contains(&trigger), "{trigger:?} isn't due: {due:?}");
+                        prop_assert!(actions.contains(&Action::WriteKillPowerFlag));
+                        // The machine orders every connected client to shut down.
+                        let clients: Vec<ClientId> = model.clients.iter().copied().collect();
+                        prop_assert_eq!(orders(&actions), clients);
+                        return Ok(());
+                    }
+                    prop_assert_eq!(due, []);
+                    prop_assert_eq!(orders(&actions), []);
+                    prop_assert!(!actions.contains(&Action::WriteKillPowerFlag));
+                    prop_assert!(!actions.contains(&Action::PowerOffSelf));
+                }
+            }
+
+            #[test]
+            fn a_shutdown_powers_off_once_and_never_reverts(steps in steps()) {
+                let start = Instant::now();
+                let mut machine = Machine::resume_shutdown(policy(), start);
+                let mut now = start;
+                let mut clients = BTreeSet::new();
+                let mut any_client_joined = false;
+                let mut power_offs = 0;
+
+                for (gap, step) in steps {
+                    now += secs(gap);
+                    let was_powering_off = machine.state() == State::PoweringOff;
+                    let actions = machine.handle(step.event(), now);
+
+                    match step {
+                        Step::Joined(client) => {
+                            clients.insert(client);
+                            any_client_joined = true;
+                            // The machine orders a client that joins during a shutdown.
+                            prop_assert_eq!(orders(&actions), [client]);
+                        }
+                        Step::Left(client) => {
+                            clients.remove(&client);
+                            prop_assert_eq!(orders(&actions), []);
+                        }
+                        _ => prop_assert_eq!(orders(&actions), []),
+                    }
+                    prop_assert!(!actions.contains(&Action::WriteKillPowerFlag));
+
+                    // The server powers off when the grace period ends, or sooner when every
+                    // client that it ordered has left.
+                    let grace_is_over = now.duration_since(start) >= secs(90);
+                    let clients_are_gone = any_client_joined && clients.is_empty();
+                    let expected = if grace_is_over || clients_are_gone || was_powering_off {
+                        State::PoweringOff
+                    } else {
+                        State::ShuttingDown
+                    };
+                    prop_assert_eq!(machine.state(), expected);
+
+                    power_offs += actions
+                        .iter()
+                        .filter(|action| **action == Action::PowerOffSelf)
+                        .count();
+                    prop_assert_eq!(power_offs, usize::from(expected == State::PoweringOff));
+                }
+            }
+        }
+    }
 }

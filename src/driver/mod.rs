@@ -5,6 +5,7 @@ use thiserror::Error;
 use crate::model::{Command, DeviceIdentity, UpsState};
 
 pub mod sim;
+pub mod thread;
 
 /// Why a driver couldn't read a UPS or send it a command.
 #[derive(Debug, Error)]

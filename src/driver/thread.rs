@@ -1,0 +1,379 @@
+//! The thread that polls one driver and publishes its readings.
+
+use std::io;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant, SystemTime};
+
+use tokio::sync::{oneshot, watch};
+use tracing::{info, warn};
+
+use super::{Driver, DriverError};
+use crate::model::{Command, DeviceIdentity, Reading, Snapshot};
+
+/// A command for the driver thread, and the channel on which the thread sends the command's
+/// result.
+#[derive(Debug)]
+pub struct Request {
+    pub command: Command,
+    pub reply: oneshot::Sender<Result<(), DriverError>>,
+}
+
+/// The channels that connect a driver thread to the rest of brownout.
+#[derive(Debug)]
+pub struct Handle {
+    /// The latest reading. It's `Lost` until the first read succeeds.
+    pub readings: watch::Receiver<Reading>,
+    pub commands: mpsc::Sender<Request>,
+}
+
+/// Starts a thread that reads a UPS every `interval` and publishes each reading.
+///
+/// `open` opens the UPS. The thread calls it at the start, and again at the next poll after a
+/// read fails. The thread retries at every poll without backing off, because the shutdown policy
+/// counts the time that the UPS is lost. The thread stops when every receiver of the readings
+/// has been dropped.
+///
+/// # Errors
+///
+/// Returns an error if the OS can't start the thread.
+pub fn spawn<D, O>(open: O, interval: Duration) -> io::Result<Handle>
+where
+    D: Driver + 'static,
+    O: FnMut() -> Result<D, DriverError> + Send + 'static,
+{
+    let (publish, readings) = watch::channel(Reading::Lost {
+        since: SystemTime::now(),
+        last: None,
+    });
+    let (commands, requests) = mpsc::channel::<Request>();
+    let mut poller = Poller::new(open);
+
+    std::thread::Builder::new()
+        .name("driver".to_owned())
+        .spawn(move || {
+            while publish.send(poller.poll(SystemTime::now())).is_ok() {
+                let next_poll = Instant::now() + interval;
+                // Commands run between polls, so a command never waits longer than one read.
+                // The loop ends when the next poll is due, even if more commands are waiting.
+                loop {
+                    let wait = next_poll.saturating_duration_since(Instant::now());
+                    if wait.is_zero() {
+                        break;
+                    }
+                    match requests.recv_timeout(wait) {
+                        Ok(request) => {
+                            // The caller may have stopped waiting for the result.
+                            let _ = request.reply.send(poller.command(request.command));
+                        }
+                        Err(RecvTimeoutError::Timeout) => break,
+                        Err(RecvTimeoutError::Disconnected) => {
+                            std::thread::sleep(wait);
+                            break;
+                        }
+                    }
+                }
+            }
+        })?;
+
+    Ok(Handle { readings, commands })
+}
+
+/// Reads a driver and turns each result into a [`Reading`]. It reopens the UPS after a failure.
+struct Poller<D, O> {
+    open: O,
+    device: Option<D>,
+    /// The identity of the first UPS that the poller read. A reopened UPS must match it.
+    identity: Option<DeviceIdentity>,
+    last: Option<Snapshot>,
+    lost_since: Option<SystemTime>,
+    /// Consecutive failed polls.
+    failures: u32,
+}
+
+impl<D, O> Poller<D, O>
+where
+    D: Driver,
+    O: FnMut() -> Result<D, DriverError>,
+{
+    fn new(open: O) -> Self {
+        Self {
+            open,
+            device: None,
+            identity: None,
+            last: None,
+            lost_since: None,
+            failures: 0,
+        }
+    }
+
+    fn poll(&mut self, now: SystemTime) -> Reading {
+        match self.read(now) {
+            Ok(snapshot) => {
+                if self.failures > 0 {
+                    info!(
+                        ups = %snapshot.identity,
+                        failures = self.failures,
+                        "the UPS responds again"
+                    );
+                }
+                self.failures = 0;
+                self.lost_since = None;
+                self.last = Some(snapshot.clone());
+
+                Reading::Live(snapshot)
+            }
+            Err(error) => {
+                self.failures = self.failures.saturating_add(1);
+                let since = *self.lost_since.get_or_insert(now);
+                let ups = self.identity.as_ref().map(tracing::field::display);
+                warn!(ups, %error, failures = self.failures, "reading the UPS failed");
+
+                Reading::Lost {
+                    since,
+                    last: self.last.clone(),
+                }
+            }
+        }
+    }
+
+    /// Reads the UPS, and opens it first if it's closed. A failed read leaves the UPS closed.
+    fn read(&mut self, now: SystemTime) -> Result<Snapshot, DriverError> {
+        let mut device = if let Some(device) = self.device.take() {
+            device
+        } else {
+            self.open()?
+        };
+        let snapshot = Snapshot {
+            at: now,
+            state: device.read()?,
+            identity: device.identity().clone(),
+        };
+        self.device = Some(device);
+        if self.identity.is_none() {
+            self.identity = Some(snapshot.identity.clone());
+        }
+
+        Ok(snapshot)
+    }
+
+    /// Opens the UPS and checks that it's the one that the poller read first.
+    fn open(&mut self) -> Result<D, DriverError> {
+        let device = (self.open)()?;
+        match &self.identity {
+            Some(expected) if device.identity() != expected => Err(DriverError::WrongDevice {
+                expected: Box::new(expected.clone()),
+                found: Box::new(device.identity().clone()),
+            }),
+            _ => Ok(device),
+        }
+    }
+
+    fn command(&mut self, command: Command) -> Result<(), DriverError> {
+        self.device
+            .as_mut()
+            .ok_or(DriverError::Disconnected)?
+            .command(command)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+    use crate::driver::sim::{Scenario, SimDriver};
+    use crate::model::UpsState;
+
+    /// The UPS is lost from 10 s to 20 s.
+    const LOST_FOR_10S: &str = r#"
+        [[step]]
+        at = "10s"
+        lost = true
+
+        [[step]]
+        at = "20s"
+        lost = false
+    "#;
+
+    fn at(seconds: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(seconds)
+    }
+
+    type Sim = SimDriver<Box<dyn FnMut() -> Duration + Send>>;
+
+    /// Builds a poller for a simulated UPS, and a handle that sets the scenario time in seconds.
+    fn poller(
+        scenario: &str,
+    ) -> (
+        Poller<Sim, impl FnMut() -> Result<Sim, DriverError>>,
+        Arc<AtomicU64>,
+    ) {
+        let scenario: Scenario = scenario.parse().unwrap();
+        let seconds = Arc::new(AtomicU64::new(0));
+        let open = {
+            let seconds = Arc::clone(&seconds);
+            move || {
+                let seconds = Arc::clone(&seconds);
+                let clock = move || Duration::from_secs(seconds.load(Ordering::Relaxed));
+                Ok(SimDriver::new(scenario.clone(), Box::new(clock) as _))
+            }
+        };
+        (Poller::new(open), seconds)
+    }
+
+    /// A UPS with another identity. The poller must reject it without reading it.
+    struct OtherUps(DeviceIdentity);
+
+    impl Driver for OtherUps {
+        fn identity(&self) -> &DeviceIdentity {
+            &self.0
+        }
+
+        fn read(&mut self) -> Result<UpsState, DriverError> {
+            unreachable!("the poller read a UPS with the wrong identity")
+        }
+
+        fn command(&mut self, _: Command) -> Result<(), DriverError> {
+            unreachable!("the poller sent a command to a UPS with the wrong identity")
+        }
+    }
+
+    #[test]
+    fn a_successful_read_publishes_a_live_snapshot() {
+        let (mut poller, _) = poller(LOST_FOR_10S);
+
+        let Reading::Live(snapshot) = poller.poll(at(5)) else {
+            panic!("the reading wasn't live");
+        };
+
+        assert_eq!(snapshot.at, at(5));
+        assert_eq!(snapshot.identity.model, "Simulated UPS");
+    }
+
+    #[test]
+    fn a_failed_read_publishes_lost_with_the_last_snapshot_and_the_time_of_the_first_failure() {
+        let (mut poller, seconds) = poller(LOST_FOR_10S);
+        let Reading::Live(last) = poller.poll(at(8)) else {
+            panic!("the reading wasn't live");
+        };
+
+        seconds.store(10, Ordering::Relaxed);
+        poller.poll(at(10));
+        let reading = poller.poll(at(12));
+
+        assert_eq!(
+            reading,
+            Reading::Lost {
+                since: at(10),
+                last: Some(last)
+            }
+        );
+    }
+
+    #[test]
+    fn the_poller_reopens_the_ups_after_a_failed_read() {
+        let (mut poller, seconds) = poller(LOST_FOR_10S);
+        seconds.store(10, Ordering::Relaxed);
+        poller.poll(at(10));
+
+        seconds.store(20, Ordering::Relaxed);
+        let reading = poller.poll(at(20));
+
+        assert!(matches!(reading, Reading::Live(_)), "{reading:?}");
+        assert_eq!(poller.failures, 0);
+    }
+
+    #[test]
+    fn a_reopened_ups_with_another_identity_stays_lost() {
+        let mut opens = 0;
+        let mut poller = Poller::new(|| {
+            opens += 1;
+            Ok(OtherUps(DeviceIdentity {
+                vendor_id: 0x0764,
+                product_id: 0x0501,
+                model: "A UPS".to_owned(),
+                serial: Some(format!("serial-{opens}")),
+            }))
+        });
+        // Sets the expected identity, as if the poller had read a first UPS and then lost it.
+        poller.identity = Some(DeviceIdentity {
+            vendor_id: 0x0764,
+            product_id: 0x0501,
+            model: "A UPS".to_owned(),
+            serial: Some("serial-0".to_owned()),
+        });
+
+        let reading = poller.poll(at(0));
+
+        assert!(matches!(reading, Reading::Lost { .. }), "{reading:?}");
+    }
+
+    #[test]
+    fn a_command_fails_while_the_ups_is_lost() {
+        let (mut poller, seconds) = poller(LOST_FOR_10S);
+        seconds.store(10, Ordering::Relaxed);
+        poller.poll(at(10));
+
+        let result = poller.command(Command::Beeper(true));
+
+        assert!(matches!(result, Err(DriverError::Disconnected)));
+    }
+
+    #[test]
+    fn the_first_successful_read_sets_the_expected_identity() {
+        let (mut poller, seconds) = poller(
+            r#"
+            [[step]]
+            at = "0s"
+            lost = true
+
+            [[step]]
+            at = "10s"
+            lost = false
+            "#,
+        );
+        poller.poll(at(0));
+        assert_eq!(poller.identity, None);
+
+        seconds.store(10, Ordering::Relaxed);
+        poller.poll(at(10));
+
+        assert!(poller.identity.is_some());
+    }
+
+    #[tokio::test]
+    async fn the_thread_publishes_readings_and_runs_commands() {
+        let scenario: Scenario = LOST_FOR_10S.parse().unwrap();
+        let mut handle = spawn(
+            move || Ok(SimDriver::new(scenario.clone(), || Duration::ZERO)),
+            Duration::from_millis(1),
+        )
+        .unwrap();
+
+        let (reply, result) = oneshot::channel();
+        handle
+            .readings
+            .wait_for(|reading| matches!(reading, Reading::Live(_)))
+            .await
+            .unwrap();
+        handle
+            .commands
+            .send(Request {
+                command: Command::Beeper(false),
+                reply,
+            })
+            .unwrap();
+        result.await.unwrap().unwrap();
+        let reading = handle
+            .readings
+            .wait_for(|reading| {
+                matches!(reading, Reading::Live(s) if s.state.beeper_enabled == Some(false))
+            })
+            .await
+            .unwrap()
+            .clone();
+
+        assert!(matches!(reading, Reading::Live(_)));
+    }
+}

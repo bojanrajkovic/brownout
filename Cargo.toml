@@ -12,7 +12,9 @@ bitflags = "2.13.2"
 humantime-serde = "1.1.1"
 serde = { version = "1.0.229", features = ["derive"] }
 thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["sync", "rt-multi-thread", "macros", "time"] }
 toml = "1.2.3"
+tracing = "0.1.44"
 
 [lints.rust]
 unsafe_code = "forbid"

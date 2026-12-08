@@ -107,8 +107,9 @@ pub trait Driver: Send {
 ```
 
 The trait is synchronous because USB HID calls block. Each driver runs on its own thread. At
-startup, brownout calls `run::<HidDriver>()` or `run::<SimDriver>()`, depending on the `driver`
-key.
+startup, brownout starts that thread with a function that opens a `HidDriver` or a `SimDriver`,
+depending on the `driver` key. The thread calls the function again to reopen the UPS after a
+failed read.
 
 ```mermaid
 flowchart LR
@@ -133,10 +134,11 @@ Consumers always see the latest reading, and a slow consumer can't block the dri
 policy. When a UPS stops responding, the driver publishes `Lost`, so consumers can tell an old
 snapshot from a current one.
 
-When a read fails, the driver thread publishes `Lost` and closes the device. It then retries with
-backoff until it reopens the device with the same vendor ID, product ID, and serial number.
-brownout logs each failed read at `WARN` with the
-report ID, the OS error, and the number of consecutive failures.
+When a read fails, the driver thread publishes `Lost` and closes the UPS. It then tries to reopen
+the UPS at every poll, without backing off, because the `lost_on_battery_for` trigger counts the
+time that the UPS is lost. The thread accepts a reopened UPS only if its vendor ID, product ID,
+model, and serial number match the UPS that the thread read first. brownout logs each failed read
+at `WARN` with the error and the number of consecutive failures.
 
 ### USB HID driver
 

@@ -153,6 +153,18 @@ impl Key {
 pub enum LayoutError {
     #[error("can't parse the report descriptor")]
     Descriptor(#[source] hidreport::ParserError),
+    #[error("the parser panicked on a malformed report descriptor: {0}")]
+    ParserPanicked(String),
+    #[error(
+        "the report descriptor declares {count} fields of {size} bits, which is more bits than a \
+         HID report has"
+    )]
+    FieldTooLarge { size: u64, count: u64 },
+    #[error(
+        "the report descriptor declares a range of {0} usages, which is more than a HID report \
+         has bits"
+    )]
+    TooManyUsages(u64),
     #[error(
         "the device has no numbered feature report with `ACPresent` or `Discharging`, so brownout \
          can't read it as a UPS"
@@ -344,13 +356,10 @@ impl Layout {
     /// Returns [`LayoutError`] if `descriptor` isn't a valid report descriptor, or if it describes
     /// a device that isn't a UPS.
     pub fn parse(descriptor: &[u8]) -> Result<Self, LayoutError> {
-        let parse = |descriptor: &[u8]| {
-            ReportDescriptor::try_from(descriptor).map_err(LayoutError::Descriptor)
-        };
         // `hidreport` drops the usage of a constant field, so parsing the descriptor unchanged
         // returns only the fields that the host can write.
-        let writable = parse(descriptor)?;
-        let readable = parse(&constants_as_data(descriptor))?;
+        let writable = parse_descriptor(descriptor)?;
+        let readable = parse_descriptor(&constants_as_data(descriptor))?;
 
         let lengths = report_lengths(&readable);
         let writable_fields = variable_fields(&writable);
@@ -520,44 +529,46 @@ impl Layout {
     }
 }
 
+/// Parses a report descriptor. Returns an error for a descriptor that would make `hidreport`
+/// panic, or allocate far more memory than a report can use.
+fn parse_descriptor(descriptor: &[u8]) -> Result<ReportDescriptor, LayoutError> {
+    check_field_sizes(descriptor)?;
+
+    // `hidreport` panics on some malformed descriptors, such as one whose first field has no
+    // usage page. `catch_unwind` converts the panic to an error.
+    std::panic::catch_unwind(|| ReportDescriptor::try_from(descriptor))
+        .map_err(|panic| {
+            let message = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied())
+                .unwrap_or("no message");
+            LayoutError::ParserPanicked(message.to_owned())
+        })?
+        .map_err(LayoutError::Descriptor)
+}
+
 /// Returns `descriptor` with the constant flag cleared on each feature field that has a usage.
 ///
 /// Some UPSes set the constant flag on the fields that the host can only read, such as the
 /// status flags and the voltages. `hidreport` treats a constant field as padding and drops its
 /// usage. This function leaves the flag set on padding, which has no usage.
 fn constants_as_data(descriptor: &[u8]) -> Vec<u8> {
-    /// The prefix byte of a long item, which has its data size in the next byte.
-    const LONG_ITEM: u8 = 0xFE;
-    /// The tag of a feature item, in the high four bits of the prefix byte.
+    /// The tag of a feature item.
     const FEATURE: u8 = 0xB;
-    const MAIN: u8 = 0;
-    const LOCAL: u8 = 2;
     /// The flag that makes a main item a constant.
     const CONSTANT: u8 = 1;
 
-    let mut descriptor = descriptor.to_vec();
+    let mut fixed = descriptor.to_vec();
     let mut has_usage = false;
-    let mut index = 0;
-    while index < descriptor.len() {
-        let prefix = descriptor[index];
-        if prefix == LONG_ITEM {
-            let size = descriptor.get(index + 1).copied().unwrap_or(0);
-            index += 3 + usize::from(size);
-            continue;
-        }
-        let size = match prefix & 0b11 {
-            3 => 4,
-            size => usize::from(size),
-        };
-        let (tag, kind) = (prefix >> 4, (prefix >> 2) & 0b11);
-
-        match kind {
+    for item in short_items(descriptor) {
+        match item.kind {
             // Tags 0 to 2 are usage, usage minimum, and usage maximum.
-            LOCAL if tag <= 2 => has_usage = true,
+            LOCAL if item.tag <= 2 => has_usage = true,
             MAIN => {
-                if tag == FEATURE
+                if item.tag == FEATURE
                     && has_usage
-                    && let Some(flags) = descriptor.get_mut(index + 1).filter(|_| size > 0)
+                    && let Some(flags) = fixed.get_mut(item.index + 1).filter(|_| item.size > 0)
                 {
                     *flags &= !CONSTANT;
                 }
@@ -566,10 +577,127 @@ fn constants_as_data(descriptor: &[u8]) -> Vec<u8> {
             }
             _ => {}
         }
+    }
+
+    fixed
+}
+
+/// The kinds of short item, from bits 2 and 3 of the prefix byte.
+const MAIN: u8 = 0;
+const GLOBAL: u8 = 1;
+const LOCAL: u8 = 2;
+
+/// One short item of a report descriptor.
+struct ShortItem {
+    /// The offset of the item's prefix byte in the descriptor.
+    index: usize,
+    /// The high four bits of the prefix byte.
+    tag: u8,
+    kind: u8,
+    /// The number of data bytes.
+    size: usize,
+    /// The data as an unsigned number. A data byte past the end of a truncated descriptor is read
+    /// as zero.
+    value: u32,
+}
+
+/// Returns the items of a report descriptor.
+///
+/// The HID spec also has long items, which no device uses. `hidreport` reads the prefix byte of
+/// a long item as a short item with two data bytes, and this function does the same, so that
+/// both see the same items.
+fn short_items(descriptor: &[u8]) -> Vec<ShortItem> {
+    let mut items = Vec::new();
+    let mut index = 0;
+    while index < descriptor.len() {
+        let prefix = descriptor[index];
+        let size = match prefix & 0b11 {
+            3 => 4,
+            size => usize::from(size),
+        };
+        let mut data = [0; 4];
+        for (byte, source) in data
+            .iter_mut()
+            .zip(descriptor.iter().skip(index + 1).take(size))
+        {
+            *byte = *source;
+        }
+        items.push(ShortItem {
+            index,
+            tag: prefix >> 4,
+            kind: (prefix >> 2) & 0b11,
+            size,
+            value: u32::from_le_bytes(data),
+        });
         index += 1 + size;
     }
 
-    descriptor
+    items
+}
+
+/// Returns an error if a field of the descriptor is larger than a HID report can be, or has more
+/// usages than a report has bits.
+///
+/// `hidreport` allocates memory for every bit and every usage that a field declares. With one
+/// wrong byte, a descriptor can make it request gigabytes, and a failed allocation aborts the
+/// process.
+///
+/// shortcut: the limits apply to each field alone, which stops a damaged descriptor. A descriptor
+/// built to exhaust memory can stay under them, so add a limit on the whole descriptor if
+/// brownout must survive a hostile USB device.
+fn check_field_sizes(descriptor: &[u8]) -> Result<(), LayoutError> {
+    /// A device sends the length of a report as a 16-bit count of bytes.
+    const MAX_REPORT_BITS: u64 = 65_535 * 8;
+    /// The global items for the size of a field in bits and the number of fields.
+    const REPORT_SIZE: u8 = 7;
+    const REPORT_COUNT: u8 = 9;
+    /// The global items that save and restore the global state.
+    const PUSH: u8 = 0xA;
+    const POP: u8 = 0xB;
+    /// The local items for the first and the last usage of a range.
+    const USAGE_MINIMUM: u8 = 1;
+    const USAGE_MAXIMUM: u8 = 2;
+    /// The main items that declare fields.
+    const FIELDS: [u8; 3] = [0x8, 0x9, 0xB];
+
+    #[derive(Clone, Copy, Default)]
+    struct State {
+        size: u64,
+        count: u64,
+        first_usage: u64,
+        last_usage: u64,
+    }
+
+    let mut state = State::default();
+    // `hidreport` saves the usage range with the global state, so this function does too.
+    let mut saved = Vec::new();
+    for item in short_items(descriptor) {
+        let value = u64::from(item.value);
+        match (item.kind, item.tag) {
+            (GLOBAL, REPORT_SIZE) => state.size = value,
+            (GLOBAL, REPORT_COUNT) => state.count = value,
+            (GLOBAL, PUSH) => saved.push(state),
+            (GLOBAL, POP) => state = saved.pop().unwrap_or(state),
+            (LOCAL, USAGE_MINIMUM) => state.first_usage = value,
+            (LOCAL, USAGE_MAXIMUM) => state.last_usage = value,
+            (MAIN, tag) => {
+                let State { size, count, .. } = state;
+                if FIELDS.contains(&tag) && size * count > MAX_REPORT_BITS {
+                    return Err(LayoutError::FieldTooLarge { size, count });
+                }
+                // The range includes its last usage.
+                let usages = (state.last_usage + 1).saturating_sub(state.first_usage);
+                if usages > MAX_REPORT_BITS {
+                    return Err(LayoutError::TooManyUsages(usages));
+                }
+                // A usage range applies only to the next main item.
+                (state.first_usage, state.last_usage) = (0, 0);
+            }
+            _ => {}
+        }
+    }
+
+    Ok(())
 }
 
 /// Maps the ID of each feature report that `descriptor` describes to the report's length in
@@ -577,11 +705,9 @@ fn constants_as_data(descriptor: &[u8]) -> Vec<u8> {
 ///
 /// # Errors
 ///
-/// Returns [`LayoutError::Descriptor`] if `descriptor` isn't a valid report descriptor.
+/// Returns [`LayoutError`] if `descriptor` isn't a valid report descriptor.
 pub fn feature_report_lengths(descriptor: &[u8]) -> Result<BTreeMap<u8, usize>, LayoutError> {
-    let descriptor = ReportDescriptor::try_from(descriptor).map_err(LayoutError::Descriptor)?;
-
-    Ok(report_lengths(&descriptor))
+    Ok(report_lengths(&parse_descriptor(descriptor)?))
 }
 
 fn report_lengths(descriptor: &ReportDescriptor) -> BTreeMap<u8, usize> {
@@ -929,5 +1055,150 @@ mod tests {
         let error = Layout::parse(&[0x26, 0xFF]).unwrap_err();
 
         assert!(matches!(error, LayoutError::Descriptor(_)));
+    }
+
+    /// Replaces the one occurrence of `item` in `descriptor` with `replacement`.
+    fn replace_item(descriptor: &[u8], item: &[u8], replacement: &[u8]) -> Vec<u8> {
+        let positions: Vec<usize> = descriptor
+            .windows(item.len())
+            .enumerate()
+            .filter(|(_, window)| *window == item)
+            .map(|(position, _)| position)
+            .collect();
+        let [position] = positions[..] else {
+            panic!("the descriptor has {} copies of the item", positions.len());
+        };
+        let mut damaged = descriptor[..position].to_vec();
+        damaged.extend_from_slice(replacement);
+        damaged.extend_from_slice(&descriptor[position + item.len()..]);
+
+        damaged
+    }
+
+    #[test]
+    fn parse_rejects_a_field_larger_than_a_report() {
+        // Replaces the report count of 1 with 2³¹ − 1.
+        let descriptor = replace_item(
+            &testing::status_descriptor(0xD0),
+            &[0x95, 0x01],
+            &[0x97, 0xFF, 0xFF, 0xFF, 0x7F],
+        );
+
+        let error = Layout::parse(&descriptor).unwrap_err();
+
+        assert!(matches!(
+            error,
+            LayoutError::FieldTooLarge {
+                size: 8,
+                count: 0x7FFF_FFFF
+            }
+        ));
+    }
+
+    #[test]
+    fn parse_rejects_a_usage_range_larger_than_a_report() {
+        // Replaces the one usage with a usage range of 1 to 2³² − 1.
+        let descriptor = replace_item(
+            &testing::status_descriptor(0xD0),
+            &[0x09, 0xD0],
+            &[0x19, 0x01, 0x2B, 0xFF, 0xFF, 0xFF, 0xFF],
+        );
+
+        let error = Layout::parse(&descriptor).unwrap_err();
+
+        assert!(matches!(error, LayoutError::TooManyUsages(0xFFFF_FFFF)));
+    }
+
+    #[test]
+    fn parse_rejects_a_descriptor_that_the_parser_panics_on() {
+        // A physical minimum in place of the first usage page leaves the first field without a
+        // usage page.
+        let mut descriptor = testing::status_descriptor(0xD0);
+        descriptor[0] = 0x35;
+
+        let error = Layout::parse(&descriptor).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "the parser panicked on a malformed report descriptor: Missing UsagePage in globals"
+        );
+    }
+
+    mod properties {
+        use std::path::Path;
+
+        use proptest::prelude::*;
+
+        use super::*;
+        use crate::driver::hid::fixture;
+
+        /// Returns the report descriptor and the reports of a real UPS.
+        fn recorded() -> (Vec<u8>, Reports) {
+            fixture::load(
+                &Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures/cyberpower-cp1500pfclcd"),
+            )
+        }
+
+        proptest! {
+            // A UPS can send any bytes as its descriptor, so `parse` must return for all of them.
+            #[test]
+            fn parse_returns_for_any_bytes(bytes in prop::collection::vec(any::<u8>(), 0..300)) {
+                let _ = Layout::parse(&bytes);
+                let _ = feature_report_lengths(&bytes);
+            }
+
+            #[test]
+            fn parse_returns_for_a_damaged_descriptor(
+                damage in prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..4),
+            ) {
+                let (mut descriptor, _) = recorded();
+                for (index, byte) in damage {
+                    let index = index.index(descriptor.len());
+                    descriptor[index] = byte;
+                }
+
+                let _ = Layout::parse(&descriptor);
+                let _ = feature_report_lengths(&descriptor);
+            }
+
+            #[test]
+            fn decode_returns_for_any_report_bytes(
+                reports in prop::collection::btree_map(
+                    0u8..0x20,
+                    prop::collection::vec(any::<u8>(), 0..8),
+                    0..24,
+                ),
+            ) {
+                let (descriptor, _) = recorded();
+                let layout = Layout::parse(&descriptor).unwrap();
+
+                let _ = layout.decode(&reports);
+            }
+
+            #[test]
+            fn a_written_delay_reads_back_as_the_next_step_at_or_after_the_delay(
+                (bits, logical_maximum) in prop_oneof![Just((8, 255)), Just((16, 32767))],
+                step in 1..=120i32,
+                fraction in 0.0..=1.0f64,
+            ) {
+                let physical_maximum = logical_maximum * step;
+                let descriptor = testing::delay_descriptor(bits, logical_maximum, physical_maximum);
+                let layout = Layout::parse(&descriptor).unwrap();
+                let (id, length) = layout.writable_report(Key::DelayBeforeShutdown).unwrap();
+                let delay = (fraction * f64::from(physical_maximum)).floor();
+                let mut report = vec![0; length];
+                report[0] = id;
+
+                layout.write(Key::DelayBeforeShutdown, delay, &mut report).unwrap();
+
+                let read = layout.items[&Key::DelayBeforeShutdown].read(&report).unwrap();
+                prop_assert!(read >= delay, "{read} s is shorter than {delay} s");
+                prop_assert!(
+                    read < delay + f64::from(step),
+                    "{read} s is a step or more longer than {delay} s"
+                );
+            }
+        }
     }
 }

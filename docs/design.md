@@ -194,6 +194,13 @@ flag is set. A constant field without a usage is padding. The driver sends a com
 field with the flag clear. When a UPS has a constant field and a writable field for the same
 usage, the driver uses the writable field.
 
+brownout can't control what a UPS sends, so the driver returns an error for a malformed report
+descriptor and keeps running. The parser allocates memory for every bit and every usage that a
+field declares. Before the driver parses a descriptor, it rejects a field that is larger than a
+HID report can be, and a usage range with more usages than a report has bits. It also turns a
+panic in the parser into an error. These checks stop a damaged descriptor. A descriptor that is
+built to exhaust memory can still pass them.
+
 For a command, the driver reads the report that contains the command's field, changes that field,
 and sends the report back. The field is `Test` for a battery test, `AudibleAlarmControl` for the
 beeper, and `DelayBeforeShutdown` for the outlet command. The driver rejects a command when the
@@ -737,6 +744,15 @@ Integration tests in `tests/` use shared helpers:
   doesn't need to store keys.
 - Recorded reports in `tests/fixtures/<model>/` test the HID driver without hardware.
 - `insta` snapshots check the discovery message and the state JSON.
+- `proptest` property tests generate inputs for the code whose rules are simple to state and easy
+  to get wrong:
+  - One runs the shutdown state machine and a small model of the shutdown rules over the same
+    event sequences. It checks that the machine starts a shutdown when the model has a trigger
+    due.
+  - Others pass the HID driver random bytes, damaged copies of a recorded descriptor, and random
+    reports, and check that the driver returns.
+  - One writes a shutdown delay to a generated field and reads it back.
+  - One converts a UPS state to its gRPC message and back.
 - The tests in `tests/mqtt.rs` publish a simulated UPS's state to a real broker. They run only when
   `cargo test` gets `--ignored` and `MQTT_TEST_BROKER` contains the broker's URL. CI starts
   Mosquitto for them.

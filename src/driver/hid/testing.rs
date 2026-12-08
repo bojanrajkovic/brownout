@@ -202,6 +202,22 @@ pub fn leaked_range_descriptor() -> Vec<u8> {
     ups.0
 }
 
+/// Returns the report descriptor of a UPS with the `ACPresent` flag in report 1 and a
+/// `DelayBeforeShutdown` field of `bits` bits in report 2. The field's logical range is zero to
+/// `logical_maximum`, and its physical range is zero to `physical_maximum` seconds.
+pub fn delay_descriptor(bits: u8, logical_maximum: i32, physical_maximum: i32) -> Vec<u8> {
+    let mut ups = Builder::default();
+    ups.collection(1, 0x04);
+    ups.value(1, BATTERY_PAGE, 0xD0, 8, (0, 1), NO_UNIT);
+    // The physical minimum and maximum.
+    ups.item(0x34, &0i32.to_le_bytes());
+    ups.item(0x44, &physical_maximum.to_le_bytes());
+    ups.value(2, POWER_PAGE, 0x57, bits, (0, logical_maximum), SECONDS);
+    ups.end_collection();
+
+    ups.0
+}
+
 /// Returns the report descriptor of a keyboard, which has no UPS values.
 pub fn keyboard_descriptor() -> Vec<u8> {
     vec![

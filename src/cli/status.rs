@@ -9,7 +9,8 @@ use brownout::grpc::proto::WatchRequest;
 use brownout::grpc::proto::ups_client::UpsClient;
 use brownout::grpc::proto::watch_event::Event;
 use brownout::model::{
-    Alarms, ChargeState, PowerSource, Reading, RealPowerSource, SelfTestResult, Snapshot, UpsState,
+    Alarms, ChargeState, DeviceIdentity, PowerSource, Reading, RealPowerSource, SelfTestResult,
+    Snapshot, UpsState,
 };
 use brownout::policy::{State, Trigger};
 use tonic::Status;
@@ -114,6 +115,21 @@ impl fmt::Display for Report<'_> {
             row("UPS:", &format!("lost since {}", timestamp(*since)))?;
             row("Last reading:", &timestamp(*at))?;
         }
+
+        write!(f, "{}", UpsReport { identity, state })
+    }
+}
+
+/// The rows that describe a UPS and one set of its readings.
+pub struct UpsReport<'a> {
+    pub identity: &'a DeviceIdentity,
+    pub state: &'a UpsState,
+}
+
+impl fmt::Display for UpsReport<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut row = |label: &str, value: &dyn fmt::Display| writeln!(f, "{label:<17}{value}");
+        let Self { identity, state } = *self;
 
         row("Model:", identity)?;
         row("Power source:", &power_source(state.power_source))?;

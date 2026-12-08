@@ -42,6 +42,13 @@ pub enum Command {
 
         state: OnOff,
     },
+    /// Read the UPS once, without the server, and print its state
+    Probe {
+        /// Also write the UPS's report descriptor and feature reports to this directory, for use
+        /// as test fixtures
+        #[arg(long, value_name = "DIR")]
+        dump: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Args)]

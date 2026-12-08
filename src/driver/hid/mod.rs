@@ -8,9 +8,11 @@ use self::layout::{Key, Layout, Reports};
 use super::{Driver, DriverError};
 use crate::model::{BatteryTest, Command, DeviceIdentity, UpsState};
 
+pub mod fixture;
 pub mod layout;
 #[cfg(test)]
 mod testing;
+pub mod usb;
 
 /// Exchanges feature reports with one HID device.
 pub trait Transport: Send {

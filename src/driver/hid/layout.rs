@@ -332,15 +332,13 @@ impl Layout {
     pub fn parse(descriptor: &[u8]) -> Result<Self, LayoutError> {
         let descriptor = ReportDescriptor::try_from(descriptor).map_err(LayoutError::Descriptor)?;
 
-        let mut lengths = BTreeMap::new();
+        let lengths = report_lengths(&descriptor);
         let mut fields = Vec::new();
         for report in descriptor.feature_reports() {
-            // A UPS numbers its reports, because it has many of them.
             let Some(id) = report.report_id() else {
                 continue;
             };
             let id = u8::from(id);
-            lengths.insert(id, report.size_in_bytes());
             for field in report.fields() {
                 // `hidreport` reads a field of at most 32 bits.
                 if let Field::Variable(field) = field
@@ -484,6 +482,32 @@ impl Layout {
                 .map(|control| control == BEEPER_ENABLED),
         })
     }
+}
+
+/// Maps the ID of each feature report that `descriptor` describes to the report's length in
+/// bytes. The length includes the ID byte.
+///
+/// # Errors
+///
+/// Returns [`LayoutError::Descriptor`] if `descriptor` isn't a valid report descriptor.
+pub fn feature_report_lengths(descriptor: &[u8]) -> Result<BTreeMap<u8, usize>, LayoutError> {
+    let descriptor = ReportDescriptor::try_from(descriptor).map_err(LayoutError::Descriptor)?;
+
+    Ok(report_lengths(&descriptor))
+}
+
+fn report_lengths(descriptor: &ReportDescriptor) -> BTreeMap<u8, usize> {
+    descriptor
+        .feature_reports()
+        .iter()
+        // Skips a report without an ID. A UPS has many reports, so it gives each one an ID.
+        .filter_map(|report| {
+            Some((
+                u8::from(report.report_id().as_ref()?),
+                report.size_in_bytes(),
+            ))
+        })
+        .collect()
 }
 
 /// The `AudibleAlarmControl` value that turns the beeper off.

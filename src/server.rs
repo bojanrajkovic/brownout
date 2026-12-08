@@ -10,6 +10,7 @@ use tokio::sync::{mpsc, watch};
 use tracing::{error, info, warn};
 
 use crate::config::{DriverConfig, Grpc, Mqtt, ServerConfig, UpsKey};
+use crate::driver::hid;
 use crate::driver::sim::{Scenario, SimDriver};
 use crate::driver::thread::{self, Handle};
 use crate::grpc::listen;
@@ -46,8 +47,6 @@ pub enum ServerError {
         path: PathBuf,
         source: Box<toml::de::Error>,
     },
-    #[error("this version of brownout can't read a USB HID UPS")]
-    NoHidDriver,
     #[error("another brownout server is using the local socket {}", path.display())]
     SocketInUse { path: PathBuf },
     #[error("can't start the network listener")]
@@ -281,7 +280,11 @@ fn check_readings(
 
 fn start_driver(driver: &DriverConfig, poll_interval: Duration) -> Result<Handle, ServerError> {
     match driver {
-        DriverConfig::Hid => Err(ServerError::NoHidDriver),
+        DriverConfig::Hid => {
+            let open = || hid::usb::find()?.into_driver();
+
+            thread::spawn(open, poll_interval).map_err(ServerError::StartThread)
+        }
         DriverConfig::Sim { scenario: path } => {
             let text = fs::read_to_string(path).map_err(|source| ServerError::ReadScenario {
                 path: path.clone(),

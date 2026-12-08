@@ -1,9 +1,11 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
 use brownout::config::{ClientConfig, Config, DriverConfig, ServerConfig};
+use brownout::driver::Driver;
+use brownout::driver::hid::{fixture, usb};
 use brownout::grpc::proto::run_command_request::Command as Requested;
 use brownout::grpc::proto::{BatteryTest, RunCommandRequest};
 use brownout::shutdown::{DryRunHost, LocalHost};
@@ -43,6 +45,7 @@ async fn main() -> ExitCode {
         Command::Beeper { connect, state } => {
             send(connect, Requested::Beeper(matches!(state, OnOff::On))).await
         }
+        Command::Probe { dump } => probe(dump.as_deref()),
     };
 
     match result {
@@ -119,6 +122,34 @@ async fn show_status(args: ConnectArgs, follow: bool) -> anyhow::Result<()> {
     let client = connect::connect(args, PathBuf::from(LOCAL_SOCKET)).await?;
 
     status::run(client, follow, &mut std::io::stdout()).await
+}
+
+/// Reads the UPS once and prints its state. If `dump` is set, it first writes the UPS's report
+/// descriptor and feature reports to the `dump` directory.
+fn probe(dump: Option<&Path>) -> anyhow::Result<()> {
+    let mut device = usb::find().context("can't find the UPS")?;
+    if let Some(directory) = dump {
+        let missing = fixture::dump(directory, &device.descriptor, &mut device.transport)?;
+        println!(
+            "Wrote the report descriptor and the feature reports to {}.",
+            directory.display()
+        );
+        for (id, error) in missing {
+            println!("The UPS didn't return feature report {id:#04x}: {error}");
+        }
+    }
+
+    let mut driver = device.into_driver()?;
+    let state = driver.read().context("can't read the UPS")?;
+    print!(
+        "{}",
+        status::UpsReport {
+            identity: driver.identity(),
+            state: &state,
+        }
+    );
+
+    Ok(())
 }
 
 /// Sends `command` to the UPS through the server.

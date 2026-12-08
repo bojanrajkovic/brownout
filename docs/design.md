@@ -235,9 +235,15 @@ that a simulated outage can't power the host off.
 
 ### Probe
 
-`brownout probe` reads the UPS once and prints the decoded state. `brownout probe --dump` also
-writes the report descriptor and raw feature reports to a fixtures directory, so the HID driver's
-tests run without hardware.
+`brownout probe` reads the UPS once, without the server, and prints the decoded state.
+`brownout probe --dump <dir>` first writes the report descriptor to `<dir>/descriptor.bin` and each
+feature report to `<dir>/feature-<id>.bin`, where `<id>` is the report ID as two hex digits. Those files are the
+fixtures for the HID driver's tests.
+
+The UPS is the HID device that has a collection with a usage from the Power Device page.
+brownout reads one UPS, so it reports an error when the host has several. Stop any program that
+claims the UPS's USB interface, such as NUT's `usbhid-ups`, before you run `brownout`. Claiming
+the interface removes the hidraw device that brownout reads.
 
 ## Shutdown policy
 

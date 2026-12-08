@@ -18,6 +18,15 @@ pub enum DriverError {
         expected: Box<DeviceIdentity>,
         found: Box<DeviceIdentity>,
     },
+    #[error("found {0} UPSes, but brownout can read only one")]
+    SeveralUpses(usize),
+    #[error("can't list the host's HID devices")]
+    Enumerate(#[source] hidapi::HidError),
+    #[error("can't open the UPS at {path}")]
+    Open {
+        path: String,
+        source: hidapi::HidError,
+    },
     #[error("can't exchange a report with the UPS")]
     Io(#[from] std::io::Error),
     #[error("can't use the UPS's report descriptor")]

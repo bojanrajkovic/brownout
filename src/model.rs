@@ -2,9 +2,11 @@
 //!
 //! Drivers produce these types, and the policy, gRPC, MQTT, and metrics consume them.
 
+use std::fmt;
 use std::time::{Duration, SystemTime};
 
 use bitflags::bitflags;
+use serde::Deserialize;
 use thiserror::Error;
 
 /// The error that a unit type returns when a value is outside the unit's range.
@@ -17,7 +19,8 @@ pub struct OutOfRange {
 }
 
 /// A share of a whole, from 0 to 100. Battery charge is a `Percent`.
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Deserialize)]
+#[serde(try_from = "f64")]
 pub struct Percent(f64);
 
 impl Percent {
@@ -44,11 +47,20 @@ impl Percent {
     }
 }
 
+impl TryFrom<f64> for Percent {
+    type Error = OutOfRange;
+
+    fn try_from(value: f64) -> Result<Self, OutOfRange> {
+        Self::new(value)
+    }
+}
+
 /// Defines a unit whose values are finite and zero or greater.
 macro_rules! non_negative_unit {
     ($(#[$doc:meta])* $name:ident, $unit:literal) => {
         $(#[$doc])*
-        #[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+        #[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Deserialize)]
+        #[serde(try_from = "f64")]
         pub struct $name(f64);
 
         impl $name {
@@ -74,6 +86,14 @@ macro_rules! non_negative_unit {
                 self.0
             }
         }
+
+        impl TryFrom<f64> for $name {
+            type Error = OutOfRange;
+
+            fn try_from(value: f64) -> Result<Self, OutOfRange> {
+                Self::new(value)
+            }
+        }
     };
 }
 
@@ -95,7 +115,8 @@ non_negative_unit!(
 );
 
 /// Where the UPS's output power comes from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PowerSource {
     Mains,
     Battery,
@@ -103,7 +124,8 @@ pub enum PowerSource {
 }
 
 /// What the battery is doing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ChargeState {
     Charging,
     Discharging,
@@ -194,6 +216,21 @@ pub struct DeviceIdentity {
     pub model: String,
     /// `None` when the UPS doesn't report a serial number.
     pub serial: Option<String>,
+}
+
+impl fmt::Display for DeviceIdentity {
+    /// Writes the identity as, for example, `0764:0501 CP1500PFCLCD (serial ABC123)`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{:04x}:{:04x} {}",
+            self.vendor_id, self.product_id, self.model
+        )?;
+        match &self.serial {
+            Some(serial) => write!(f, " (serial {serial})"),
+            None => write!(f, " (no serial)"),
+        }
+    }
 }
 
 /// A UPS's state at one moment.

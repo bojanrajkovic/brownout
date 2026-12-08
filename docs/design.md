@@ -165,9 +165,25 @@ needed it, and each has a test against that device's recorded reports.
 
 ### Simulator
 
-`SimDriver` replays a scenario file, which is a timeline of state changes such as "at 0 s on
-battery, at 30 s runtime 280 s". Tests use `SimDriver`, and you can run it by hand to rehearse an
-outage:
+`SimDriver` replays a scenario file, which is a timeline of state changes:
+
+```toml
+[[step]]
+at = "0s"
+power_source = "battery"
+runtime = "10m"
+
+[[step]]
+at = "30s"
+runtime = "280s"
+
+[[step]]
+at = "60s"
+lost = true # the UPS stops responding
+```
+
+A step changes only the readings that it sets. Tests use `SimDriver`, and you can run it by hand
+to rehearse an outage:
 
 ```sh
 brownout run --dry-run --driver sim --scenario tests/scenarios/long-outage.toml

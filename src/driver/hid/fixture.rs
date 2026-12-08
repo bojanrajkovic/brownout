@@ -63,6 +63,22 @@ pub fn dump(
     Ok(missing)
 }
 
+/// Reads the report descriptor and the feature reports that [`dump`] wrote to `directory`.
+#[cfg(test)]
+pub(super) fn load(directory: &Path) -> (Vec<u8>, layout::Reports) {
+    let descriptor = std::fs::read(directory.join(DESCRIPTOR_FILE)).unwrap();
+    let reports = (0..=u8::MAX)
+        .filter_map(|id| match std::fs::read(directory.join(report_file(id))) {
+            Ok(report) => Some((id, report)),
+            // `dump` writes a file only for the reports that the UPS has.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => panic!("can't read report {id:#04x}: {error}"),
+        })
+        .collect();
+
+    (descriptor, reports)
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;

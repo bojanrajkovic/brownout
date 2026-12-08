@@ -188,6 +188,8 @@ pub struct Item {
     field: VariableField,
     /// Whether the field is a quantity with a unit, or a flag or code.
     is_quantity: bool,
+    /// Whether the descriptor lets the host write the field.
+    is_writable: bool,
 }
 
 impl Item {
@@ -269,15 +271,22 @@ impl Item {
             self.ranges();
         let physical = value / self.unit_factor();
         let span = physical_maximum - physical_minimum;
-        let logical = if !self.is_quantity {
-            value
-        } else if span == 0.0 {
-            physical
+        let logical = if self.is_quantity {
+            let logical = if span == 0.0 {
+                physical
+            } else {
+                (physical - physical_minimum) * (logical_maximum - logical_minimum) / span
+                    + logical_minimum
+            };
+            // The only quantity that brownout writes is a delay, and one step of the field can
+            // be a whole minute. Because the driver rounds up, the UPS waits at least the
+            // requested delay. Subtracting 1e-6 first stops floating-point error in the division
+            // from rounding an exact step up to the next one. Adding zero turns a negative zero
+            // into zero.
+            (logical - 1e-6).ceil() + 0.0
         } else {
-            (physical - physical_minimum) * (logical_maximum - logical_minimum) / span
-                + logical_minimum
-        }
-        .round();
+            value.round()
+        };
         if !(logical_minimum..=logical_maximum).contains(&logical) {
             return Err(WriteError::OutOfRange {
                 value,
@@ -330,35 +339,32 @@ impl Layout {
     /// Returns [`LayoutError`] if `descriptor` isn't a valid report descriptor, or if it describes
     /// a device that isn't a UPS.
     pub fn parse(descriptor: &[u8]) -> Result<Self, LayoutError> {
-        let descriptor = ReportDescriptor::try_from(descriptor).map_err(LayoutError::Descriptor)?;
+        let parse = |descriptor: &[u8]| {
+            ReportDescriptor::try_from(descriptor).map_err(LayoutError::Descriptor)
+        };
+        // `hidreport` drops the usage of a constant field, so parsing the descriptor unchanged
+        // returns only the fields that the host can write.
+        let writable = parse(descriptor)?;
+        let readable = parse(&constants_as_data(descriptor))?;
 
-        let lengths = report_lengths(&descriptor);
-        let mut fields = Vec::new();
-        for report in descriptor.feature_reports() {
-            let Some(id) = report.report_id() else {
-                continue;
-            };
-            let id = u8::from(id);
-            for field in report.fields() {
-                // `hidreport` reads a field of at most 32 bits.
-                if let Field::Variable(field) = field
-                    && (1..=32).contains(&field.bits.len())
-                {
-                    fields.push((id, field));
-                }
-            }
-        }
-
+        let lengths = report_lengths(&readable);
+        let writable_fields = variable_fields(&writable);
+        let readable_fields = variable_fields(&readable);
         let items: BTreeMap<Key, Item> = Key::ALL
             .into_iter()
             .filter_map(|key| {
-                let (report, field) = find(&fields, key)?;
+                // A UPS can have two fields with the same usage, such as a writable delay and a
+                // read-only countdown. The driver sends commands to the writable field, so that
+                // field comes first.
+                let writable = find(&writable_fields, key);
+                let (report, field) = writable.or_else(|| find(&readable_fields, key))?;
                 Some((
                     key,
                     Item {
                         report,
                         field: field.clone(),
                         is_quantity: key.is_quantity(),
+                        is_writable: writable.is_some(),
                     },
                 ))
             })
@@ -383,15 +389,15 @@ impl Layout {
     }
 
     /// Returns the ID and the length in bytes of the report that has `key`, or `None` if the UPS
-    /// doesn't have the value.
+    /// has no writable field for `key`.
     #[must_use]
-    pub fn report(&self, key: Key) -> Option<(u8, usize)> {
-        let id = self.items.get(&key)?.report;
+    pub fn writable_report(&self, key: Key) -> Option<(u8, usize)> {
+        let id = self.items.get(&key).filter(|item| item.is_writable)?.report;
 
         Some((id, self.lengths[&id]))
     }
 
-    /// Writes `value` into `report`, which must be the report that [`Layout::report`] returns
+    /// Writes `value` into `report`, which must be the report that [`Layout::writable_report`] returns
     /// for `key`.
     ///
     /// # Errors
@@ -484,6 +490,58 @@ impl Layout {
     }
 }
 
+/// Returns `descriptor` with the constant flag cleared on each feature field that has a usage.
+///
+/// Some UPSes set the constant flag on the fields that the host can only read, such as the
+/// status flags and the voltages. `hidreport` treats a constant field as padding and drops its
+/// usage. This function leaves the flag set on padding, which has no usage.
+fn constants_as_data(descriptor: &[u8]) -> Vec<u8> {
+    /// The prefix byte of a long item, which has its data size in the next byte.
+    const LONG_ITEM: u8 = 0xFE;
+    /// The tag of a feature item, in the high four bits of the prefix byte.
+    const FEATURE: u8 = 0xB;
+    const MAIN: u8 = 0;
+    const LOCAL: u8 = 2;
+    /// The flag that makes a main item a constant.
+    const CONSTANT: u8 = 1;
+
+    let mut descriptor = descriptor.to_vec();
+    let mut has_usage = false;
+    let mut index = 0;
+    while index < descriptor.len() {
+        let prefix = descriptor[index];
+        if prefix == LONG_ITEM {
+            let size = descriptor.get(index + 1).copied().unwrap_or(0);
+            index += 3 + usize::from(size);
+            continue;
+        }
+        let size = match prefix & 0b11 {
+            3 => 4,
+            size => usize::from(size),
+        };
+        let (tag, kind) = (prefix >> 4, (prefix >> 2) & 0b11);
+
+        match kind {
+            // Tags 0 to 2 are usage, usage minimum, and usage maximum.
+            LOCAL if tag <= 2 => has_usage = true,
+            MAIN => {
+                if tag == FEATURE
+                    && has_usage
+                    && let Some(flags) = descriptor.get_mut(index + 1).filter(|_| size > 0)
+                {
+                    *flags &= !CONSTANT;
+                }
+                // A usage applies only to the next main item.
+                has_usage = false;
+            }
+            _ => {}
+        }
+        index += 1 + size;
+    }
+
+    descriptor
+}
+
 /// Maps the ID of each feature report that `descriptor` describes to the report's length in
 /// bytes. The length includes the ID byte.
 ///
@@ -533,6 +591,28 @@ fn self_test_result(value: f64) -> Option<SelfTestResult> {
     // The codes are whole numbers.
     .find(|(code, _)| (code - value).abs() < 0.5)
     .map(|(_, result)| result)
+}
+
+/// Returns every feature-report field that has a usage and that `hidreport` can read, paired
+/// with the ID of its report. Skips reports without an ID.
+fn variable_fields(descriptor: &ReportDescriptor) -> Vec<(u8, &VariableField)> {
+    let mut fields = Vec::new();
+    for report in descriptor.feature_reports() {
+        let Some(id) = report.report_id() else {
+            continue;
+        };
+        let id = u8::from(id);
+        for field in report.fields() {
+            // `hidreport` reads a field of at most 32 bits.
+            if let Field::Variable(field) = field
+                && (1..=32).contains(&field.bits.len())
+            {
+                fields.push((id, field));
+            }
+        }
+    }
+
+    fields
 }
 
 /// Finds the field for `key` among the fields of every feature report.
@@ -714,7 +794,7 @@ mod tests {
     #[test]
     fn write_stores_a_value_in_the_field_s_bits() {
         let layout = layout();
-        let (id, length) = layout.report(Key::DelayBeforeShutdown).unwrap();
+        let (id, length) = layout.writable_report(Key::DelayBeforeShutdown).unwrap();
         let mut report = vec![id, 0xFF, 0xFF];
 
         layout
@@ -769,6 +849,41 @@ mod tests {
             report,
             [testing::STATUS, testing::AC_PRESENT | testing::CHARGING]
         );
+    }
+
+    #[test]
+    fn parse_reads_a_constant_field_that_has_a_usage() {
+        // The flags byte follows the feature item's prefix. 0x03 sets the constant flag and
+        // the variable flag.
+        let mut descriptor = testing::status_descriptor(0xD0);
+        let flags = descriptor.len() - 2;
+        assert_eq!(descriptor[flags - 1..=flags], [0xB1, 0x02]);
+        descriptor[flags] = 0x03;
+
+        let layout = Layout::parse(&descriptor).unwrap();
+
+        let state = layout.decode(&Reports::from([(1, vec![1, 1])])).unwrap();
+        assert_eq!(state.power_source, PowerSource::Mains);
+    }
+
+    #[test]
+    fn writable_report_returns_none_for_a_constant_field() {
+        let mut descriptor = testing::status_descriptor(0xD0);
+        let writable = Layout::parse(&descriptor).unwrap();
+        let flags = descriptor.len() - 2;
+        descriptor[flags] = 0x03;
+        let constant = Layout::parse(&descriptor).unwrap();
+
+        assert_eq!(writable.writable_report(Key::AcPresent), Some((1, 2)));
+        assert_eq!(constant.writable_report(Key::AcPresent), None);
+    }
+
+    #[test]
+    fn constants_as_data_leaves_padding_unchanged() {
+        // The made-up UPS pads its status report with a three-bit constant that has no usage.
+        let descriptor = testing::descriptor();
+
+        assert_eq!(constants_as_data(&descriptor), descriptor);
     }
 
     #[test]

@@ -186,23 +186,20 @@ from centimeters and grams, and one volt or one watt is 10⁷ of those base unit
 therefore means whole volts or watts. A value outside its type's range, such as a charge of 101%,
 becomes `None`.
 
+Some UPSes set the constant flag on the fields that the host can only read, such as the status
+flags and the voltages. The driver reads every feature field that has a usage, whether or not the
+flag is set. A constant field without a usage is padding. The driver sends a command only to a
+field with the flag clear. When a UPS has a constant field and a writable field for the same
+usage, the driver uses the writable field.
+
 For a command, the driver reads the report that contains the command's field, changes that field,
 and sends the report back. The field is `Test` for a battery test, `AudibleAlarmControl` for the
 beeper, and `DelayBeforeShutdown` for the outlet command. The driver rejects a command when the
 UPS doesn't have its field.
 
-### Quirks
-
-Some UPSes report values that don't follow the spec. A quirk entry matches a device by vendor ID
-and, optionally, by product ID and model string. When several entries match, brownout applies the
-most specific one. The model string is needed because one product ID can cover many models:
-CyberPower uses 0764:0501 for many of its UPSes.
-
-Built-in entries are in a static table. `[[quirk]]` entries in the TOML file add to it or
-override it, so a fix for a new device doesn't need a release.
-
-The `Fix` enum lists the corrections a quirk can apply. Each variant exists because a real device
-needed it, and each has a test against that device's recorded reports.
+The UPS counts the outlet delay in steps, and the descriptor gives the length of one step. The
+driver converts the delay to steps and rounds up. If it rounded to the nearest step, a UPS with a
+one-minute step would read a 20-second delay as zero and cut the power at once.
 
 ### Simulator
 
@@ -672,7 +669,7 @@ for the unit.
 |---|---|
 | `src/model.rs` | The UPS model and commands |
 | `src/config.rs` | TOML parsing and validation |
-| `src/driver/` | The `Driver` trait, `HidDriver`, `SimDriver`, and quirks |
+| `src/driver/` | The `Driver` trait, `HidDriver`, and `SimDriver` |
 | `src/policy.rs` | The shutdown state machine |
 | `src/server.rs` | Server mode: passes readings to the policy and carries out its actions |
 | `src/client.rs` | Client mode: watches the server and powers the host off |

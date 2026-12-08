@@ -109,7 +109,7 @@ impl<T: Transport> Driver for HidDriver<T> {
         };
         let (id, length) = self
             .layout
-            .report(key)
+            .writable_report(key)
             .ok_or(DriverError::Unsupported(command))?;
 
         // The report may have other fields, so the driver reads the current report and changes
@@ -124,11 +124,14 @@ impl<T: Transport> Driver for HidDriver<T> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::time::Duration;
 
     use super::testing::FakeTransport;
     use super::*;
-    use crate::model::{Percent, PowerSource};
+    use crate::model::{
+        Alarms, ChargeState, Load, Percent, PowerSource, RealPower, SelfTestResult, Volts, Watts,
+    };
 
     fn identity() -> DeviceIdentity {
         DeviceIdentity {
@@ -207,6 +210,77 @@ mod tests {
             driver.transport.sent,
             [[testing::BEEPER, 1], [testing::TEST, 2]]
         );
+    }
+
+    /// Builds a driver from the files that `brownout probe --dump` wrote for a real UPS.
+    fn recorded(model: &str) -> HidDriver<FakeTransport> {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(model);
+        let (descriptor, reports) = fixture::load(&directory);
+
+        HidDriver::new(identity(), &descriptor, FakeTransport::new(reports)).unwrap()
+    }
+
+    #[test]
+    fn the_driver_reads_a_cyberpower_cp1500pfclcd() {
+        let mut driver = recorded("cyberpower-cp1500pfclcd");
+
+        let state = driver.read().unwrap();
+
+        let volts = |volts| Some(Volts::new(volts).unwrap());
+        let load = Load::new(48.0).unwrap();
+        let nominal = Watts::new(900.0).unwrap();
+        assert_eq!(
+            state,
+            UpsState {
+                power_source: PowerSource::Mains,
+                charge_state: ChargeState::Resting,
+                ups_low_battery: false,
+                alarms: Alarms::empty(),
+                battery_charge: Some(Percent::new(100.0).unwrap()),
+                runtime: Some(Duration::from_mins(11)),
+                battery_voltage: volts(24.0),
+                load: Some(load),
+                real_power: Some(RealPower::estimate(load, nominal)),
+                nominal_real_power: Some(nominal),
+                input_voltage: volts(119.0),
+                output_voltage: volts(119.0),
+                low_transfer_voltage: volts(88.0),
+                high_transfer_voltage: volts(139.0),
+                self_test_result: Some(SelfTestResult::NotRun),
+                beeper_enabled: Some(true),
+            }
+        );
+    }
+
+    #[test]
+    fn the_driver_sends_a_cyberpower_cp1500pfclcd_its_shutdown_delay_in_minutes() {
+        let mut driver = recorded("cyberpower-cp1500pfclcd");
+
+        driver
+            .command(Command::ShutdownReturn {
+                delay: Duration::from_mins(2),
+            })
+            .unwrap();
+
+        // The descriptor's physical range makes one step of the field 60 seconds.
+        assert_eq!(driver.transport.sent, [[0x15, 2, 0]]);
+    }
+
+    #[test]
+    fn a_shutdown_delay_rounds_up_to_the_next_step_of_the_field() {
+        let mut driver = recorded("cyberpower-cp1500pfclcd");
+
+        driver
+            .command(Command::ShutdownReturn {
+                delay: Duration::from_secs(20),
+            })
+            .unwrap();
+
+        // Rounding to the nearest step would send zero, and a delay of zero cuts the power at
+        // once.
+        assert_eq!(driver.transport.sent, [[0x15, 1, 0]]);
     }
 
     #[test]

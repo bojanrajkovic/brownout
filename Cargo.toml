@@ -18,7 +18,11 @@ humantime-serde = "1.1.1"
 hyper-util = { version = "0.1.21", features = ["tokio"] }
 prost = "0.14.6"
 prost-types = "0.14.6"
+rumqttc = { version = "0.25.1", default-features = false, features = ["use-rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-native-certs = "0.8.5"
 serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["sync", "rt-multi-thread", "macros", "time", "net"] }
 tokio-stream = { version = "0.1.19", features = ["net"] }
@@ -39,7 +43,9 @@ unsafe_code = "forbid"
 pedantic = { level = "warn", priority = -1 }
 
 [dev-dependencies]
+insta = { version = "1.49.0", features = ["json"] }
 rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "pem", "ring"] }
+serde_json = "1.0.157"
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["process"] }
 toml = "1.2.3"

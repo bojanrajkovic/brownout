@@ -7,6 +7,7 @@ pub mod config;
 pub mod driver;
 pub mod grpc;
 pub mod model;
+pub mod mqtt;
 pub mod policy;
 pub mod server;
 pub mod shutdown;

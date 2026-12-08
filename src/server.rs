@@ -9,12 +9,13 @@ use thiserror::Error;
 use tokio::sync::{mpsc, watch};
 use tracing::{error, info, warn};
 
-use crate::config::{DriverConfig, ServerConfig};
+use crate::config::{DriverConfig, Grpc, Mqtt, ServerConfig, UpsKey};
 use crate::driver::sim::{Scenario, SimDriver};
 use crate::driver::thread::{self, Handle};
 use crate::grpc::listen;
 use crate::grpc::service::{Channels, ClientEvent, UpsService};
 use crate::model::UpsState;
+use crate::mqtt;
 use crate::policy::{Action, Event, Machine, MissingReading, ShutdownPolicy, State, Trigger};
 use crate::shutdown::{Host, KillPowerFlag};
 
@@ -50,6 +51,8 @@ pub enum ServerError {
     SocketInUse { path: PathBuf },
     #[error("can't start the network listener")]
     Listen(#[from] listen::ListenError),
+    #[error("can't start the MQTT task")]
+    Mqtt(#[from] mqtt::task::MqttError),
     #[error("can't start the driver thread")]
     StartThread(#[source] io::Error),
     #[error(transparent)]
@@ -89,21 +92,18 @@ pub async fn run(
     let (client_events, mut clients) = mpsc::unbounded_channel();
     // Maps each connected client to the sender that orders it to shut down.
     let mut orders = BTreeMap::new();
-    let service = UpsService::new(Channels {
+    let channels = Channels {
         readings: readings.clone(),
         policy: policy_states,
         commands,
         clients: client_events,
-    });
+    };
+    if let Some(mqtt) = &config.mqtt {
+        start_mqtt(mqtt, &config.ups_key, &config.ups.name, &channels)?;
+    }
+    let service = UpsService::new(channels);
     if let Some(grpc) = &config.grpc {
-        let listener = listen::bind_network(grpc)?;
-        let service = service.for_network(grpc.clients.clone());
-        info!(address = %grpc.listen, "serving clients over mTLS");
-        tokio::spawn(async move {
-            if let Err(error) = listen::serve_network(listener, service).await {
-                error!(%error, "the network listener stopped");
-            }
-        });
+        start_network_listener(grpc, &service)?;
     }
     if let Some(path) = &options.socket {
         start_local_socket(path, service)?;
@@ -179,6 +179,37 @@ pub async fn run(
             }
         }
     }
+}
+
+/// Starts the task that publishes the UPS's state to the broker in `mqtt`.
+fn start_mqtt(
+    mqtt: &Mqtt,
+    key: &UpsKey,
+    name: &str,
+    channels: &Channels,
+) -> Result<(), ServerError> {
+    let channels = mqtt::task::Channels {
+        readings: channels.readings.clone(),
+        policy: channels.policy.clone(),
+        commands: channels.commands.clone(),
+    };
+    mqtt::task::start(mqtt, key, name, channels)?;
+
+    Ok(())
+}
+
+/// Binds the address in `grpc` and serves `service` on it over mTLS.
+fn start_network_listener(grpc: &Grpc, service: &UpsService) -> Result<(), ServerError> {
+    let listener = listen::bind_network(grpc)?;
+    let service = service.for_network(grpc.clients.clone());
+    info!(address = %grpc.listen, "serving clients over mTLS");
+    tokio::spawn(async move {
+        if let Err(error) = listen::serve_network(listener, service).await {
+            error!(%error, "the network listener stopped");
+        }
+    });
+
+    Ok(())
 }
 
 /// Returns the trigger to publish with `state`: the one that started the shutdown, for as long

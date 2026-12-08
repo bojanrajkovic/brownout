@@ -15,3 +15,10 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      - name: Start an MQTT broker for the MQTT tests
+        run: |
+          docker run --detach --publish 127.0.0.1:1883:1883 eclipse-mosquitto:2 mosquitto -c /mosquitto-no-auth.conf
+          timeout 30 bash -c 'until nc -z 127.0.0.1 1883; do sleep 0.5; done'
+      - run: cargo test --test mqtt -- --ignored
+        env:
+          MQTT_TEST_BROKER: mqtt://127.0.0.1:1883

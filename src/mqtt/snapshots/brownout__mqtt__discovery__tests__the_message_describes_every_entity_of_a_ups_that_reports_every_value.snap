@@ -1,0 +1,207 @@
+---
+source: src/mqtt/discovery.rs
+expression: message
+---
+{
+  "availability_topic": "brownout/rack/availability",
+  "components": {
+    "battery_charge": {
+      "device_class": "battery",
+      "name": "Battery charge",
+      "platform": "sensor",
+      "state_class": "measurement",
+      "state_topic": "brownout/rack/state",
+      "unique_id": "brownout_rack_battery_charge",
+      "unit_of_measurement": "%",
+      "value_template": "{{ value_json.battery_charge }}"
+    },
+    "battery_test_deep": {
+      "command_topic": "brownout/rack/command",
+      "entity_category": "config",
+      "name": "Deep battery test",
+      "payload_press": "battery_test_deep",
+      "platform": "button",
+      "unique_id": "brownout_rack_battery_test_deep"
+    },
+    "battery_test_quick": {
+      "command_topic": "brownout/rack/command",
+      "entity_category": "config",
+      "name": "Quick battery test",
+      "payload_press": "battery_test_quick",
+      "platform": "button",
+      "unique_id": "brownout_rack_battery_test_quick"
+    },
+    "battery_voltage": {
+      "device_class": "voltage",
+      "entity_category": "diagnostic",
+      "name": "Battery voltage",
+      "platform": "sensor",
+      "state_class": "measurement",
+      "state_topic": "brownout/rack/state",
+      "unique_id": "brownout_rack_battery_voltage",
+      "unit_of_measurement": "V",
+      "value_template": "{{ value_json.battery_voltage }}"
+    },
+    "beeper": {
+      "command_topic": "brownout/rack/command",
+      "entity_category": "config",
+      "name": "Beeper",
+      "payload_off": "beeper_off",
+      "payload_on": "beeper_on",
+      "platform": "switch",
+      "state_off": "OFF",
+      "state_on": "ON",
+      "state_topic": "brownout/rack/state",
+      "unique_id": "brownout_rack_beeper",
+      "value_template": "{{ 'ON' if value_json.beeper_enabled else 'OFF' }}"
+    },
+    "high_transfer_voltage": {
+      "device_class": "voltage",
+      "entity_category": "diagnostic",
+      "name": "High transfer voltage",
+      "platform": "sensor",
+      "state_class": "measurement",
+      "state_topic": "brownout/rack/state",
+      "unique_id": "brownout_rack_high_transfer_voltage",
+      "unit_of_measurement": "V",
+      "value_template": "{{ value_json.high_transfer_voltage }}"
+    },
+    "input_voltage": {
+      "device_class": "voltage",
+      "name": "Input voltage",
+      "platform": "sensor",
+      "state_class": "measurement",
+      "state_topic": "brownout/rack/state",
+      "unique_id": "brownout_rack_input_voltage",
+      "unit_of_measurement": "V",
+      "value_template": "{{ value_json.input_voltage }}"
+    },
+    "load": {
+      "name": "Load",
+      "platform": "sensor",
+      "state_class": "measurement",
+      "state_topic": "brownout/rack/state",
+      "unique_id": "brownout_rack_load",
+      "unit_of_measurement": "%",
+      "value_template": "{{ value_json.load }}"
+    },
+    "low_transfer_voltage": {
+      "device_class": "voltage",
+      "entity_category": "diagnostic",
+      "name": "Low transfer voltage",
+      "platform": "sensor",
+      "state_class": "measurement",
+      "state_topic": "brownout/rack/state",
+      "unique_id": "brownout_rack_low_transfer_voltage",
+      "unit_of_measurement": "V",
+      "value_template": "{{ value_json.low_transfer_voltage }}"
+    },
+    "nominal_real_power": {
+      "device_class": "power",
+      "entity_category": "diagnostic",
+      "name": "Nominal real power",
+      "platform": "sensor",
+      "state_class": "measurement",
+      "state_topic": "brownout/rack/state",
+      "unique_id": "brownout_rack_nominal_real_power",
+      "unit_of_measurement": "W",
+      "value_template": "{{ value_json.nominal_real_power }}"
+    },
+    "on_battery": {
+      "name": "On battery",
+      "platform": "binary_sensor",
+      "state_topic": "brownout/rack/state",
+      "unique_id": "brownout_rack_on_battery",
+      "value_template": "{{ 'ON' if value_json.on_battery else 'OFF' }}"
+    },
+    "output_voltage": {
+      "device_class": "voltage",
+      "name": "Output voltage",
+      "platform": "sensor",
+      "state_class": "measurement",
+      "state_topic": "brownout/rack/state",
+      "unique_id": "brownout_rack_output_voltage",
+      "unit_of_measurement": "V",
+      "value_template": "{{ value_json.output_voltage }}"
+    },
+    "policy_state": {
+      "device_class": "enum",
+      "name": "Policy state",
+      "options": [
+        "online",
+        "on_battery",
+        "shutting_down",
+        "powering_off"
+      ],
+      "platform": "sensor",
+      "state_topic": "brownout/rack/state",
+      "unique_id": "brownout_rack_policy_state",
+      "value_template": "{{ value_json.policy_state }}"
+    },
+    "real_power": {
+      "device_class": "power",
+      "name": "Real power",
+      "platform": "sensor",
+      "state_class": "measurement",
+      "state_topic": "brownout/rack/state",
+      "unique_id": "brownout_rack_real_power",
+      "unit_of_measurement": "W",
+      "value_template": "{{ value_json.real_power }}"
+    },
+    "runtime": {
+      "device_class": "duration",
+      "name": "Runtime",
+      "platform": "sensor",
+      "state_class": "measurement",
+      "state_topic": "brownout/rack/state",
+      "unique_id": "brownout_rack_runtime",
+      "unit_of_measurement": "s",
+      "value_template": "{{ value_json.runtime }}"
+    },
+    "self_test_result": {
+      "device_class": "enum",
+      "entity_category": "diagnostic",
+      "name": "Self-test result",
+      "options": [
+        "passed",
+        "warning",
+        "failed",
+        "aborted",
+        "in_progress",
+        "not_run"
+      ],
+      "platform": "sensor",
+      "state_topic": "brownout/rack/state",
+      "unique_id": "brownout_rack_self_test_result",
+      "value_template": "{{ value_json.self_test_result }}"
+    },
+    "status": {
+      "device_class": "enum",
+      "name": "Status",
+      "options": [
+        "online",
+        "on_battery",
+        "bypass"
+      ],
+      "platform": "sensor",
+      "state_topic": "brownout/rack/state",
+      "unique_id": "brownout_rack_status",
+      "value_template": "{{ value_json.status }}"
+    }
+  },
+  "device": {
+    "identifiers": [
+      "brownout_rack"
+    ],
+    "model": "CP1500PFCLCD",
+    "name": "Rack UPS",
+    "serial_number": "ABC123"
+  },
+  "origin": {
+    "name": "brownout",
+    "support_url": "https://github.com/bojanrajkovic/brownout",
+    "sw_version": "[version]"
+  },
+  "payload_available": "online",
+  "payload_not_available": "offline"
+}

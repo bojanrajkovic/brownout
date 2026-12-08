@@ -1,0 +1,25 @@
+---
+source: src/mqtt/state.rs
+expression: message
+---
+{
+  "status": "online",
+  "policy_state": "online",
+  "on_battery": false,
+  "charge_state": "charging",
+  "battery_charge": 100.0,
+  "battery_voltage": 24.0,
+  "runtime": 600,
+  "load": 35.0,
+  "real_power": 315.0,
+  "nominal_real_power": 900.0,
+  "input_voltage": 120.0,
+  "output_voltage": 120.0,
+  "low_transfer_voltage": 88.0,
+  "high_transfer_voltage": 139.0,
+  "self_test_result": "passed",
+  "beeper_enabled": true,
+  "replace_battery": false,
+  "overload": false,
+  "ups_low_battery": false
+}

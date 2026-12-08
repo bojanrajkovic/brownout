@@ -488,6 +488,8 @@ url = "mqtts://broker.example:8883"
 ca = "/etc/brownout/mqtt-ca.crt"     # optional; default is the system's root certificates
 username = "brownout"                # optional
 password_file = "/etc/brownout/mqtt-password"
+cert = "/etc/brownout/mqtt.crt"      # optional client certificate; needs `key`
+key = "/etc/brownout/mqtt.key"
 topic_prefix = "brownout"            # default
 discovery_prefix = "homeassistant"   # default
 ```
@@ -501,17 +503,26 @@ discovery_prefix = "homeassistant"   # default
 brownout publishes `offline` when the UPS is lost, and the broker publishes it from the last-will
 message when brownout disconnects. The broker's access control decides who may publish commands.
 
-brownout publishes a status change at once and any other change at most once every 10 seconds, because
-runtime and load change on almost every poll.
+brownout publishes a change to a measurement at most once every 10 seconds, because runtime and
+load change on almost every poll. The measurements are the charge, the runtime, the load, the real
+power, and the voltages. brownout publishes any other change at once.
+
+brownout reads the password and the TLS files at startup, and exits if one is unreadable or
+invalid. A dry
+run skips MQTT, because a simulated outage would appear in Home Assistant as a real one.
 
 ### Home Assistant discovery
 
-brownout publishes Home Assistant discovery messages when it connects and whenever Home Assistant
-announces `online` on `<discovery_prefix>/status`. The discovery messages set `has_entity_name`,
-so Home Assistant builds entity IDs from the UPS's `name` in the TOML file and each entity's name.
+brownout publishes one retained discovery message on
+`<discovery_prefix>/device/brownout_<ups>/config`. The message uses Home Assistant's device
+discovery, which describes a device and all its entities in one message. brownout publishes the
+message when it connects and whenever Home Assistant announces `online` on
+`<discovery_prefix>/status`.
+
+Home Assistant builds entity IDs from the UPS's `name` in the TOML file and each entity's name.
 For a UPS named "Rack UPS", Home Assistant creates `sensor.rack_ups_battery_charge`.
 
-brownout publishes:
+The message describes:
 
 - Sensors for battery charge, battery voltage, runtime, load, real power, nominal real power,
   input voltage, output voltage, the low and high transfer voltages, and the last self-test
@@ -522,6 +533,10 @@ brownout publishes:
 - A binary sensor that's on while the UPS runs on battery.
 - Buttons for the quick and deep battery tests, and a switch for the beeper.
 
+The message leaves out the entity for a value that the UPS doesn't report, because that entity
+would stay "Unknown". So brownout publishes the message after it first reads the UPS,
+and again when the UPS starts to report another value.
+
 The unique ID combines the UPS's config key with the entity key, so Home Assistant keeps
 the same entities when the UPS's `name` changes. brownout uses the config key instead of the
 serial number because some UPSes don't report one.
@@ -530,8 +545,9 @@ serial number because some UPSes don't report one.
 
 The broker may run on a host that brownout is shutting down. The MQTT task runs separately from
 the policy and reads only the latest reading from the `watch` channel, so a missing broker can't
-block the policy. While the broker is down, the
-task reconnects with backoff and skips stale readings.
+block the policy. While the broker is down, the task stops publishing and
+tries to reconnect. It waits one second before the first attempt and doubles the wait after each
+failure, up to a minute. When it reconnects, it publishes the latest reading.
 
 ## Telemetry
 
@@ -592,4 +608,7 @@ Integration tests in `tests/` use shared helpers:
 - `tests/common/tls.rs` generates a throwaway CA and certificates with `rcgen`, so the repository
   doesn't need to store keys.
 - Recorded reports in `tests/fixtures/<model>/` test the HID driver without hardware.
-- `insta` snapshots check discovery messages and the state JSON.
+- `insta` snapshots check the discovery message and the state JSON.
+- The tests in `tests/mqtt.rs` publish a simulated UPS's state to a real broker. They run only when
+  `cargo test` gets `--ignored` and `MQTT_TEST_BROKER` contains the broker's URL. CI starts
+  Mosquitto for them.

@@ -17,6 +17,7 @@ use thiserror::Error;
 
 use crate::grpc::client::ServerUrl;
 use crate::grpc::permissions::PermissionMap;
+use crate::mqtt::BrokerUrl;
 use crate::policy::{ShutdownPolicy, Triggers};
 
 /// Why brownout couldn't load its config file.
@@ -36,7 +37,7 @@ pub enum ConfigError {
 #[serde(try_from = "RawConfig")]
 pub enum Config {
     /// The file has a `[ups.<key>]` table.
-    Server(ServerConfig),
+    Server(Box<ServerConfig>),
     /// The file has a `[client]` table.
     Client(ClientConfig),
 }
@@ -69,6 +70,8 @@ pub struct ServerConfig {
     pub shutdown: Shutdown,
     /// The network listener for clients. Without it, the server listens only on the local socket.
     pub grpc: Option<Grpc>,
+    /// The MQTT broker. The server publishes over MQTT only when the file has an `[mqtt]` table.
+    pub mqtt: Option<Mqtt>,
 }
 
 impl FromStr for ServerConfig {
@@ -110,6 +113,12 @@ pub enum Invalid {
     NoTrigger,
     #[error("`{0}` must be longer than zero")]
     Zero(&'static str),
+    #[error("`[mqtt]` has `password_file` but no `username`")]
+    PasswordWithoutUsername,
+    #[error("`[mqtt]` needs both `cert` and `key`, or neither")]
+    HalfClientCertificate,
+    #[error("`{0}` in `[mqtt]` must be a topic without `#`, `+`, or a `/` at either end")]
+    TopicPrefix(&'static str),
 }
 
 #[derive(Deserialize)]
@@ -119,6 +128,7 @@ struct RawConfig {
     ups: BTreeMap<UpsKey, Ups>,
     shutdown: Option<Shutdown>,
     grpc: Option<Grpc>,
+    mqtt: Option<Mqtt>,
     client: Option<ClientConfig>,
 }
 
@@ -127,7 +137,7 @@ impl TryFrom<RawConfig> for Config {
 
     fn try_from(raw: RawConfig) -> Result<Self, Invalid> {
         let Some(client) = raw.client else {
-            return server(raw).map(Self::Server);
+            return server(raw).map(|config| Self::Server(Box::new(config)));
         };
 
         if !raw.ups.is_empty() {
@@ -136,6 +146,8 @@ impl TryFrom<RawConfig> for Config {
             Err(Invalid::ServerTable("shutdown"))
         } else if raw.grpc.is_some() {
             Err(Invalid::ServerTable("grpc"))
+        } else if raw.mqtt.is_some() {
+            Err(Invalid::ServerTable("mqtt"))
         } else {
             Ok(Self::Client(client))
         }
@@ -147,7 +159,7 @@ impl TryFrom<RawConfig> for ServerConfig {
 
     fn try_from(raw: RawConfig) -> Result<Self, Invalid> {
         match Config::try_from(raw)? {
-            Config::Server(config) => Ok(config),
+            Config::Server(config) => Ok(*config),
             Config::Client(_) => Err(Invalid::NotServer),
         }
     }
@@ -163,6 +175,7 @@ fn server(raw: RawConfig) -> Result<ServerConfig, Invalid> {
             ups,
             shutdown: raw.shutdown.ok_or(Invalid::NoShutdown)?,
             grpc: raw.grpc,
+            mqtt: raw.mqtt,
         }),
         (None, _) => Err(Invalid::NoMode),
         (Some(_), count) => Err(Invalid::ManyUpses(count)),
@@ -319,6 +332,102 @@ pub struct Grpc {
     pub clients: PermissionMap,
 }
 
+/// The `[mqtt]` table.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "RawMqtt")]
+pub struct Mqtt {
+    pub url: BrokerUrl,
+    /// The CA that signed the broker's certificate, as a PEM file. Without it, brownout trusts
+    /// the system's root certificates.
+    pub ca: Option<PathBuf>,
+    pub login: Option<Login>,
+    /// The certificate and key that brownout presents to the broker.
+    pub client_certificate: Option<ClientCertificate>,
+    pub topic_prefix: String,
+    pub discovery_prefix: String,
+}
+
+/// The username and password that brownout sends to the broker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Login {
+    pub username: String,
+    /// The file that contains the password. Without it, brownout sends an empty password.
+    pub password_file: Option<PathBuf>,
+}
+
+/// A certificate and its private key, both as PEM files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientCertificate {
+    pub cert: PathBuf,
+    pub key: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawMqtt {
+    url: BrokerUrl,
+    ca: Option<PathBuf>,
+    username: Option<String>,
+    password_file: Option<PathBuf>,
+    cert: Option<PathBuf>,
+    key: Option<PathBuf>,
+    #[serde(default = "default_topic_prefix")]
+    topic_prefix: String,
+    #[serde(default = "default_discovery_prefix")]
+    discovery_prefix: String,
+}
+
+fn default_topic_prefix() -> String {
+    "brownout".to_owned()
+}
+
+fn default_discovery_prefix() -> String {
+    "homeassistant".to_owned()
+}
+
+impl TryFrom<RawMqtt> for Mqtt {
+    type Error = Invalid;
+
+    fn try_from(raw: RawMqtt) -> Result<Self, Invalid> {
+        let login = match (raw.username, raw.password_file) {
+            (Some(username), password_file) => Some(Login {
+                username,
+                password_file,
+            }),
+            (None, Some(_)) => return Err(Invalid::PasswordWithoutUsername),
+            (None, None) => None,
+        };
+        let client_certificate = match (raw.cert, raw.key) {
+            (Some(cert), Some(key)) => Some(ClientCertificate { cert, key }),
+            (None, None) => None,
+            _ => return Err(Invalid::HalfClientCertificate),
+        };
+        // brownout builds topics from the prefixes. A broker rejects a topic that has a wildcard or
+        // an empty level, so a prefix with either is invalid.
+        for (key, prefix) in [
+            ("topic_prefix", &raw.topic_prefix),
+            ("discovery_prefix", &raw.discovery_prefix),
+        ] {
+            let valid = !prefix.is_empty()
+                && !prefix.contains(['#', '+'])
+                && !prefix.starts_with('/')
+                && !prefix.ends_with('/');
+            if !valid {
+                return Err(Invalid::TopicPrefix(key));
+            }
+        }
+
+        Ok(Self {
+            url: raw.url,
+            ca: raw.ca,
+            login,
+            client_certificate,
+            topic_prefix: raw.topic_prefix,
+            discovery_prefix: raw.discovery_prefix,
+        })
+    }
+}
+
 /// The `[shutdown]` table.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "RawShutdown")]
@@ -442,6 +551,7 @@ mod tests {
                     outlet_off_after: secs(60),
                 },
                 grpc: None,
+                mqtt: None,
             }
         );
     }
@@ -675,5 +785,70 @@ mod tests {
             parse_any(&[CLIENT, r#"server_lost_grace = "0s""#]).unwrap_err(),
             "`server_lost_grace` must be longer than zero"
         );
+    }
+
+    const MQTT: &str = r#"
+        [mqtt]
+        url = "mqtts://broker.example:8883"
+    "#;
+
+    #[test]
+    fn an_mqtt_table_has_default_prefixes() {
+        let mqtt = parse(&[UPS, SHUTDOWN, MQTT]).unwrap().mqtt.unwrap();
+
+        assert_eq!(mqtt.url.to_string(), "mqtts://broker.example:8883");
+        assert_eq!(mqtt.topic_prefix, "brownout");
+        assert_eq!(mqtt.discovery_prefix, "homeassistant");
+        assert_eq!(mqtt.login, None);
+    }
+
+    #[test]
+    fn an_mqtt_table_with_a_username_and_a_password_file_has_a_login() {
+        let login = r#"
+            username = "brownout"
+            password_file = "/etc/brownout/mqtt-password"
+        "#;
+
+        let mqtt = parse(&[UPS, SHUTDOWN, MQTT, login]).unwrap().mqtt.unwrap();
+
+        assert_eq!(
+            mqtt.login,
+            Some(Login {
+                username: "brownout".to_owned(),
+                password_file: Some(PathBuf::from("/etc/brownout/mqtt-password")),
+            })
+        );
+    }
+
+    #[test]
+    fn an_mqtt_password_without_a_username_is_invalid() {
+        assert_eq!(
+            error(&[UPS, SHUTDOWN, MQTT, r#"password_file = "/p""#]),
+            "`[mqtt]` has `password_file` but no `username`"
+        );
+    }
+
+    #[test]
+    fn an_mqtt_certificate_without_its_key_is_invalid() {
+        assert_eq!(
+            error(&[UPS, SHUTDOWN, MQTT, r#"cert = "/c""#]),
+            "`[mqtt]` needs both `cert` and `key`, or neither"
+        );
+    }
+
+    #[test]
+    fn a_topic_prefix_with_a_wildcard_or_a_slash_at_either_end_is_invalid() {
+        for prefix in ["", "home/#", "+", "/brownout", "brownout/"] {
+            assert_eq!(
+                error(&[
+                    UPS,
+                    SHUTDOWN,
+                    MQTT,
+                    &format!(r#"topic_prefix = "{prefix}""#)
+                ]),
+                "`topic_prefix` in `[mqtt]` must be a topic without `#`, `+`, or a `/` at either \
+                 end"
+            );
+        }
     }
 }

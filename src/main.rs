@@ -59,7 +59,7 @@ async fn main() -> ExitCode {
 
 async fn run(args: RunArgs) -> anyhow::Result<()> {
     match Config::load(&args.config)? {
-        Config::Server(config) => run_server(args, config).await,
+        Config::Server(config) => run_server(args, *config).await,
         Config::Client(config) => run_client(&args, config).await,
     }
 }
@@ -72,6 +72,9 @@ async fn run_server(args: RunArgs, mut config: ServerConfig) -> anyhow::Result<(
         // A dry run skips the network listener, because a shutdown order from a dry run would
         // power the clients off.
         config.grpc = None;
+        // A dry run skips MQTT, because a simulated outage would appear in Home Assistant as a
+        // real one.
+        config.mqtt = None;
     }
     let options = server::Options {
         poll_interval: POLL_INTERVAL,

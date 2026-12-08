@@ -636,8 +636,8 @@ Each release includes a .deb (cargo-deb) and an RPM (cargo-generate-rpm) for amd
 When you push a tag that starts with `v`, the release workflow builds the packages on native
 GitHub Actions runners and attaches them to a GitHub release. The workflow fails if the tag
 doesn't match the version in `Cargo.toml`. The release stays a draft until the packages for both
-architectures are attached. The runners use the oldest Ubuntu image, so that the binary runs on hosts
-with an older glibc. The packages install the same files from `packaging/`:
+architectures are attached. The runners use the oldest Ubuntu image, so that the binary runs on
+hosts with an older glibc. The packages install the same files from `packaging/`:
 
 | Path | Purpose |
 |---|---|
@@ -663,7 +663,8 @@ brownout runs as `unconfined_service_t`, so it doesn't need its own SELinux poli
 
 The unit's sandbox restricts brownout to hidraw devices, write access to `/run/brownout`, and
 Unix, IP, and netlink sockets. The unit starts before the network is online, because the server
-must read the UPS as soon as it starts. Set the `OTEL_EXPORTER_OTLP_*` variables in a drop-in file for the unit.
+must read the UPS as soon as it starts. Set the `OTEL_EXPORTER_OTLP_*` variables in a drop-in file
+for the unit.
 
 ## Source layout and tests
 

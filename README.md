@@ -1,0 +1,20 @@
+# brownout
+
+brownout monitors a UPS and shuts down the machines it powers before the battery runs out. It's a
+replacement for [Network UPS Tools](https://networkupstools.org/) (NUT), written in Rust.
+
+It's early. Nothing runs yet.
+
+## What it does
+
+- Reads USB HID UPSes through the kernel's hidraw device, with a quirks table for vendors that
+  bend the spec.
+- Shuts hosts down in order from a policy in one TOML file, and can dry-run that policy against a
+  simulated UPS.
+- Streams UPS state to client hosts over gRPC with mutual TLS.
+- Publishes UPS state to MQTT with Home Assistant discovery.
+- Exports traces, metrics, and logs over OpenTelemetry (OTLP).
+
+## Hardware
+
+brownout supports only UPSes its author owns. Today that's a CyberPower CP1500PFCLCD on USB.

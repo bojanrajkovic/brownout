@@ -1,0 +1,14 @@
+[package]
+name = "brownout"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "UPS monitoring and shutdown daemon; a replacement for Network UPS Tools"
+repository = "https://github.com/bojanrajkovic/brownout"
+publish = false
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }

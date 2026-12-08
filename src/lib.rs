@@ -1,0 +1,3 @@
+//! brownout watches a UPS and shuts down the hosts that the UPS powers before the battery runs out.
+//!
+//! `docs/design.md` describes how the parts fit together.

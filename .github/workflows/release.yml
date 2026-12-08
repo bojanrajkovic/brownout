@@ -12,7 +12,7 @@ env:
 
 jobs:
   draft:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v7
       - name: Check that the tag matches the version in Cargo.toml
@@ -41,6 +41,6 @@ jobs:
 
   publish:
     needs: package
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - run: gh release edit "$GITHUB_REF_NAME" --draft=false --repo "$GITHUB_REPOSITORY"

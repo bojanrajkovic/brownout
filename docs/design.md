@@ -1,0 +1,477 @@
+# brownout design
+
+brownout watches a UPS, decides when the hosts that the UPS powers must shut down, and shuts them
+down in a safe order. One binary runs in two modes:
+
+- **Server mode** runs on the host the UPS is plugged into. It reads the UPS over USB, runs the
+  shutdown policy, and serves UPS state to clients and to MQTT.
+- **Client mode** runs on every other host the UPS powers. It subscribes to the server's gRPC stream
+  and powers its host off when the server sends a shutdown order.
+
+```mermaid
+flowchart LR
+  ups[(UPS)] -- USB HID --> drv
+  subgraph server [server host: brownout server]
+    drv[driver thread] -- snapshots --> core[policy state machine]
+    core --> grpc[gRPC server]
+    core --> mqtt[MQTT publisher]
+    core --> otel[OTLP metrics]
+  end
+  grpc <-- gRPC over mTLS --> client[client host: brownout client]
+  mqtt --> broker[(MQTT broker)] --> ha[Home Assistant]
+  otel --> collector[(OTLP collector)]
+```
+
+The rest of this document covers each part, in the order that data flows through them.
+
+## Configuration
+
+Each host has one TOML file, `/etc/brownout/brownout.toml`. brownout validates the file at startup.
+If a key is invalid, brownout exits with an error that includes the key. A `[server]` table selects server mode, and a
+`[client]` table selects client mode. Durations use `humantime` syntax, such as `"120s"`.
+
+In server mode, each UPS has its own `[ups.<key>]` table:
+
+```toml
+[ups.rack]
+name = "Rack UPS" # display name
+driver = "hid"
+```
+
+The key, `rack` here, identifies the UPS in MQTT topics and Home Assistant unique IDs. Changing
+`name` changes only what people see.
+
+brownout reads each secret from a separate file. A key that ends in `_file`, such as
+`password_file`, sets the path to that file.
+
+## UPS model
+
+brownout describes a UPS with its own typed model. The model replaces the flag strings, such as
+`OL CHRG LB`, that Network UPS Tools (NUT) uses.
+
+```rust
+pub struct Snapshot {
+    pub at: SystemTime,
+    pub identity: DeviceIdentity, // vendor ID, product ID, model, serial number
+    pub state: UpsState,
+}
+
+pub struct UpsState {
+    pub power_source: PowerSource, // Mains | Battery | Bypass
+    pub charge_state: ChargeState, // Charging | Discharging | Resting
+    pub ups_low_battery: bool,     // what the UPS reports; the policy decides what it means
+    pub alarms: Alarms,            // ReplaceBattery, Overload, ... as bitflags
+    pub battery_charge: Option<Percent>,
+    pub runtime: Option<Duration>,
+    pub load: Option<Percent>,
+    pub real_power: Option<RealPower>,
+    pub input_voltage: Option<Volts>,
+    // ...
+}
+
+pub struct RealPower {
+    pub watts: Watts,
+    pub source: RealPowerSource, // Measured | Estimated
+}
+```
+
+Readings are `Option` because UPS models differ in what they report. `Percent`, `Volts`, and
+`Watts` are newtypes, and `Percent` checks its range when it's built.
+
+When the UPS doesn't report real power, brownout estimates it as load × nominal real power and
+marks it `Estimated`. Consumers then read one value instead of each computing their own. Every
+output includes the real power source: a `source` attribute on the metric, a `real_power_source` field in the
+MQTT state, and an enum field in the gRPC snapshot.
+
+Commands are an enum, so code can only send commands that brownout supports:
+
+```rust
+pub enum Command {
+    BatteryTest(BatteryTest), // Quick | Deep
+    ShutdownReturn { delay: Duration },
+    Beeper(bool),
+}
+```
+
+## Drivers
+
+A driver reads a UPS and sends it commands:
+
+```rust
+pub trait Driver: Send {
+    fn identity(&self) -> &DeviceIdentity;
+    fn read(&mut self) -> Result<UpsState, DriverError>;
+    fn command(&mut self, cmd: Command) -> Result<(), DriverError>;
+}
+```
+
+The trait is synchronous because USB HID calls block. Each driver runs on its own thread. At
+startup, brownout calls `run::<HidDriver>()` or `run::<SimDriver>()`, depending on the `driver`
+key.
+
+```mermaid
+flowchart LR
+  subgraph thread [driver thread]
+    poll[read every 2 s] -->|error| reopen[reopen with backoff]
+    reopen --> poll
+  end
+  poll -- "watch channel (latest reading)" --> tokio[policy, gRPC, MQTT, metrics]
+  tokio -- "mpsc channel (commands)" --> thread
+```
+
+The driver thread publishes each reading to a `watch` channel:
+
+```rust
+pub enum Reading {
+    Live(Snapshot),
+    Lost { since: SystemTime, last: Option<Snapshot> },
+}
+```
+
+Consumers always see the latest reading, and a slow consumer can't block the driver or the
+policy. When a UPS stops responding, the driver publishes `Lost`, so consumers can tell an old
+snapshot from a current one.
+
+When a read fails, the driver thread publishes `Lost` and closes the device. It then retries with
+backoff until it reopens the device with the same vendor ID, product ID, and serial number.
+brownout logs each failed read at `WARN` with the
+report ID, the OS error, and the number of consecutive failures.
+
+### USB HID driver
+
+`HidDriver` reads UPSes that implement the USB HID Power Device Class. Most consumer UPSes
+implement this class.
+
+- `hidapi` opens the kernel's hidraw device. The kernel's USB HID driver stays bound, so the
+  kernel handles USB resets and re-enumeration. NUT detaches the kernel driver and drives the
+  device through libusb instead.
+- `hidreport` parses the report descriptor, and `hut` defines the Power Device (0x84) and Battery
+  System (0x85) usage pages.
+- The driver polls feature reports every 2 seconds.
+
+### Quirks
+
+Some UPSes report values that don't follow the spec. A quirk entry matches a device by vendor ID
+and, optionally, by product ID and model string. When several entries match, brownout applies the
+most specific one. The model string is needed because one product ID can cover many models:
+CyberPower uses 0764:0501 for many of its UPSes.
+
+Built-in entries are in a static table. `[[quirk]]` entries in the TOML file add to it or
+override it, so a fix for a new device doesn't need a release.
+
+The `Fix` enum lists the corrections a quirk can apply. Each variant exists because a real device
+needed it, and each has a test against that device's recorded reports.
+
+### Simulator
+
+`SimDriver` replays a scenario file, which is a timeline of state changes such as "at 0 s on
+battery, at 30 s runtime 280 s". Tests use `SimDriver`, and you can run it by hand to rehearse an
+outage:
+
+```sh
+brownout run --dry-run --driver sim --scenario tests/scenarios/long-outage.toml
+```
+
+### Probe
+
+`brownout probe` reads the UPS once and prints the decoded state. `brownout probe --dump` also
+writes the report descriptor and raw feature reports to a fixtures directory, so the HID driver's
+tests run without hardware.
+
+## Shutdown policy
+
+The server's policy decides when to shut down:
+
+```toml
+[shutdown]
+on_battery_for      = "120s" # trigger: on battery this long
+runtime_below       = "300s" # trigger: reported runtime below this
+lost_on_battery_for = "30s"  # trigger: UPS lost this long, and its last reading was on battery
+client_grace        = "90s"  # longest wait for clients to disconnect
+outlet_off_after    = "60s"  # delay between the outlet command and the UPS cutting its outlets
+```
+
+At least one of `on_battery_for` and `runtime_below` is required, and `lost_on_battery_for`
+defaults to 30 seconds. brownout protects the triggers against bad UPS data in three ways:
+
+- `runtime_below` fires only after three consecutive readings below the threshold, because a UPS
+  can report one wrong value and a shutdown can't be cancelled.
+- brownout exits at its first reading if the UPS doesn't report a value that a configured trigger
+  needs, such as runtime for `runtime_below`.
+- The policy ignores the UPS's own low-battery flag, because some UPSes set it wrongly. brownout
+  still reports the flag in its telemetry.
+
+### State machine
+
+```mermaid
+stateDiagram-v2
+  Online --> OnBattery: on battery
+  OnBattery --> Online: mains returns
+  OnBattery --> ShuttingDown: a trigger fires
+  ShuttingDown --> PoweringOff: all clients disconnected, or client_grace elapsed
+```
+
+The policy is a pure state machine in the "sans-IO" style. It takes events and returns actions,
+and the caller performs the I/O:
+
+```rust
+impl Machine {
+    pub fn handle(&mut self, event: Event, now: Instant) -> Vec<Action>;
+}
+```
+
+- Events: `Reading(Reading)`, `Tick`, and `ClientDisconnected(name)`.
+- Actions: `OrderClientsShutdown`, `WriteKillPowerFlag`, `PowerOffSelf`, and
+  `Emit(PolicyEvent)`.
+
+The caller passes the current time, so tests drive the machine with plain `Instant` values.
+
+Once the machine enters `ShuttingDown`, the shutdown runs to completion even if mains returns.
+The UPS then cuts its outlets after the delay and restores them when mains returns, so every host
+boots again. Cancelling partway would leave some hosts off and others running.
+
+The machine stores the time that the UPS went on battery only in memory. If brownout restarts
+while the UPS is on battery, the `on_battery_for` timer starts again from zero. `runtime_below`
+still applies.
+
+### Shutdown sequence
+
+```mermaid
+sequenceDiagram
+  participant S as server
+  participant C as client
+  participant U as UPS
+  S->>S: write /run/brownout/killpower
+  S->>C: ShutdownOrder (gRPC stream)
+  C->>C: logind PowerOff
+  C--xS: stream closes as systemd stops brownout
+  S->>S: logind PowerOff
+  Note over S: systemd stops services, unmounts filesystems
+  S->>U: shutdown hook: brownout kill-power
+  Note over U: cuts outlets after outlet_off_after, restores them when mains returns
+```
+
+- **Client disconnects mean "shutting down".** systemd stops the brownout client early in the
+  client's shutdown, so its stream closes within seconds. Clients and the server therefore shut
+  down in parallel. The outlet delay gives a client that is slower than the server time to finish before the
+  UPS cuts power.
+- **Powering off uses logind over D-Bus.** brownout calls `org.freedesktop.login1.Manager.PowerOff`
+  through `zbus` and `zbus_systemd`. logind emits `PrepareForShutdown` and waits for delay
+  inhibitors, such as the one kubelet takes for graceful node shutdown. A polkit rule lets the
+  `brownout` user power off even while other users are logged in or a program holds a block
+  inhibitor.
+- **The flag file records that a shutdown has started.** On entering `ShuttingDown`, the server
+  writes the device identity and outlet delay to `/run/brownout/killpower`. If brownout restarts
+  and finds the file, it resumes `ShuttingDown`. Booting clears `/run`, so the file is gone when the
+  hosts come back up.
+- **Late clients still get the order.** The server sends `ShutdownOrder` to every client with
+  the `shutdown` permission that connects while the server is in `ShuttingDown`.
+- **brownout sends the outlet command last.** The packaged systemd shutdown hook runs after every
+  service has stopped and most filesystems are unmounted. systemd keeps `/run` and the root
+  filesystem available to hooks. If the flag file exists, the hook runs
+  `brownout kill-power --flag /run/brownout/killpower`. That command needs only the flag file and
+  the USB device, so it works without D-Bus or the TOML file.
+- **brownout retries failed steps.** It repeats the `PowerOff` call every few seconds until logind
+  accepts it. `kill-power` retries the outlet command until it succeeds or systemd's 90-second
+  hook timeout expires.
+- **A client that loses the server shuts down on its own.** The client tries to reconnect for
+  `server_lost_grace`, 60 seconds by default. If it can't reconnect in that time, and the last
+  state it received was on battery or `ShuttingDown`, it powers off. Without this behavior, a dead
+  server or network switch would leave the client running until the battery is empty. The grace period keeps a restart of the
+  server process from shutting the client down.
+
+### Dry-run
+
+With `--dry-run`, brownout logs every action, including the D-Bus call or command it would make,
+instead of performing it. Run it with the real driver to test the policy against a real power cut
+without shutting anything down.
+
+## gRPC API
+
+The server and its clients communicate over gRPC, which the server provides with `tonic`. The schema lives in
+`proto/brownout/v1/brownout.proto`:
+
+```proto
+package brownout.v1;
+
+service Ups {
+  // Streams the current reading first, then every change, policy event, and shutdown order.
+  rpc Watch(WatchRequest) returns (stream WatchEvent);
+  rpc RunCommand(RunCommandRequest) returns (RunCommandResponse);
+}
+
+message WatchEvent {
+  oneof event {
+    Snapshot snapshot = 1;
+    UpsLost lost = 2;
+    PolicyEvent policy = 3;
+    ShutdownOrder shutdown = 4;
+  }
+}
+```
+
+- The messages have the same fields as the UPS model. Optional readings use proto3 `optional`, and times use
+  `google.protobuf.Duration` and `Timestamp`.
+- `RunCommand` runs battery tests and turns the beeper on or off. Only the shutdown hook sends the
+  outlet command.
+- The version is part of the package name, so a breaking change goes in a new `brownout.v2`
+  package.
+- Both sides send HTTP/2 keepalive pings every 10 seconds and drop a connection after 20 seconds
+  without a reply. So the server stops waiting for a dead client, and a client detects a dead
+  server.
+
+### mTLS and permissions
+
+The server requires a client certificate signed by the CA in its config. It reads the DNS
+names from each caller's certificate and looks them up in a permission map:
+
+```toml
+[grpc]
+listen = "[::]:7000"
+cert = "/etc/brownout/tls/server.crt"
+key  = "/etc/brownout/tls/server.key"
+ca   = "/etc/brownout/tls/ca.crt"
+
+[grpc.clients]
+"client.example.internal" = ["read", "shutdown"]
+"admin.example.internal"  = ["read", "command"]
+```
+
+| Permission | Allows |
+|---|---|
+| `read` | `Watch` |
+| `command` | `RunCommand` |
+| `shutdown` | Receiving shutdown orders. The server waits for these clients to disconnect. |
+
+`listen` is required. brownout reads certificates at startup, so a new certificate needs a
+restart.
+
+### Client mode and CLI
+
+A client's `[client]` table sets the server URL and the client's certificate, key, and CA. The
+client calls `Watch`, reconnects with backoff when the stream drops, and powers off when it
+receives a `ShutdownOrder`.
+
+The CLI uses the same client code:
+
+```sh
+brownout status [--follow]
+brownout test-battery quick|deep
+brownout beeper on|off
+```
+
+## MQTT and Home Assistant
+
+brownout uses `rumqttc` to publish UPS state to any MQTT 3.1.1 broker. It uses only features every
+broker has: retained messages, a last-will message, and password or client-certificate auth.
+
+```toml
+[mqtt]
+url = "mqtts://broker.example:8883"
+ca = "/etc/brownout/mqtt-ca.crt"     # optional; default is the system's root certificates
+username = "brownout"                # optional
+password_file = "/etc/brownout/mqtt-password"
+topic_prefix = "brownout"            # default
+discovery_prefix = "homeassistant"   # default
+```
+
+| Topic | Contents |
+|---|---|
+| `<prefix>/<ups>/state` | One retained JSON object with every reading |
+| `<prefix>/<ups>/availability` | `online` while brownout is reading the UPS, otherwise `offline` |
+| `<prefix>/<ups>/command` | `battery_test_quick`, `battery_test_deep`, `beeper_on`, `beeper_off` |
+
+brownout publishes `offline` when the UPS is lost, and the broker publishes it from the last-will
+message when brownout disconnects. The broker's access control decides who may publish commands.
+
+brownout publishes a status change at once and any other change at most once every 10 seconds, because
+runtime and load change on almost every poll.
+
+### Home Assistant discovery
+
+brownout publishes Home Assistant discovery messages when it connects and whenever Home Assistant
+announces `online` on `<discovery_prefix>/status`. The discovery messages set `has_entity_name`,
+so Home Assistant builds entity IDs from the UPS's `name` in the TOML file and each entity's name.
+For a UPS named "Rack UPS", Home Assistant creates `sensor.rack_ups_battery_charge`.
+
+brownout publishes:
+
+- Sensors for battery charge, battery voltage, runtime, load, real power, nominal real power,
+  input voltage, output voltage, the low and high transfer voltages, and the last self-test
+  result.
+- An enum sensor for status: `online`, `on_battery`, or `bypass`.
+- An enum sensor for the policy state: `online`, `on_battery`, or `shutting_down`.
+- A binary sensor that's on while the UPS runs on battery.
+- Buttons for the quick and deep battery tests, and a switch for the beeper.
+
+The unique ID combines the UPS's config key with the entity key, so Home Assistant keeps
+the same entities when the UPS's `name` changes. brownout uses the config key instead of the
+serial number because some UPSes don't report one.
+
+### MQTT never delays a shutdown
+
+The broker may run on a host that brownout is shutting down. The MQTT task runs separately from
+the policy and reads only the latest reading from the `watch` channel, so a missing broker can't
+block the policy. While the broker is down, the
+task reconnects with backoff and skips stale readings.
+
+## Telemetry
+
+- **Metrics** go out over OTLP/gRPC. brownout reads the standard `OTEL_EXPORTER_OTLP_*`
+  environment variables, so the TOML file has no telemetry section. Observable gauges report
+  charge, runtime, load, real power, voltages, and on-battery status (0 or 1) from the latest
+  snapshot. While the UPS is lost, these gauges stop reporting, and a separate gauge reports
+  whether the UPS is reachable.
+  Counters track driver errors, reconnects, and failed MQTT publishes, and a gauge counts
+  connected gRPC clients.
+- **Logs** go to journald through `tracing-journald`, with fields such as the UPS name and
+  outcome. On a terminal, brownout prints plain text instead. During a shutdown, an OTLP collector
+  powered by the same UPS may already be down, so journald has the only full record.
+
+brownout doesn't export traces. Most of its operations are short local steps, and its one long
+operation, the shutdown, runs while a collector powered by the same UPS is going down.
+
+## Packaging
+
+Each release includes a .deb (cargo-deb) and an RPM (cargo-generate-rpm) for amd64 and arm64,
+built on native GitHub Actions runners. The packages install the same files from `packaging/`:
+
+| Path | Purpose |
+|---|---|
+| `/usr/bin/brownout` | The binary |
+| `/usr/lib/systemd/system/brownout.service` | Runs `brownout run` with systemd sandboxing |
+| `/usr/lib/sysusers.d/brownout.conf` | Creates the `brownout` user |
+| `/usr/lib/udev/rules.d/70-brownout.rules` | Gives the `brownout` group access to supported UPS hidraw devices |
+| `/usr/share/polkit-1/rules.d/50-brownout.rules` | Lets the `brownout` user power the host off |
+| `/usr/lib/systemd/system-shutdown/brownout` | Sends the outlet command at the end of shutdown |
+
+A shared post-install script runs `systemd-sysusers` and `udevadm trigger`. On Fedora, brownout
+runs as `unconfined_service_t`, so it doesn't need its own SELinux policy.
+
+## Source layout and tests
+
+| Path | Contents |
+|---|---|
+| `src/model.rs` | The UPS model and commands |
+| `src/config.rs` | TOML parsing and validation |
+| `src/driver/` | The `Driver` trait, `HidDriver`, `SimDriver`, and quirks |
+| `src/policy/` | The shutdown state machine |
+| `src/shutdown.rs` | Carries out actions, or logs them in dry-run mode |
+| `src/grpc/` | Server, client, permission checks, and model conversions |
+| `src/mqtt/` | Discovery messages and the publisher |
+| `src/telemetry.rs` | journald logging and OTLP metrics |
+| `src/cli.rs` | CLI commands |
+| `proto/brownout/v1/` | The gRPC schema |
+| `packaging/` | Files the .deb and RPM install |
+
+Unit tests are in the same files as the code they test. They cover the state machine's transitions, quirk
+precedence, permission checks, model conversions, and the MQTT publish rate.
+
+Integration tests in `tests/` use shared helpers:
+
+- `SimDriver` and scenario files in `tests/scenarios/` drive server mode end to end in dry-run
+  mode.
+- `tests/common/tls.rs` generates a throwaway CA and certificates with `rcgen`, so the repository
+  doesn't need to store keys.
+- Recorded reports in `tests/fixtures/<model>/` test the HID driver without hardware.
+- `insta` snapshots check discovery messages and the state JSON.

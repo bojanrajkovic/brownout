@@ -397,8 +397,8 @@ impl Layout {
         Some((id, self.lengths[&id]))
     }
 
-    /// Writes `value` into `report`, which must be the report that [`Layout::writable_report`] returns
-    /// for `key`.
+    /// Writes `value` into `report`, which must be the report that [`Layout::writable_report`]
+    /// returns for `key`.
     ///
     /// # Errors
     ///

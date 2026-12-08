@@ -185,7 +185,9 @@ impl RealPower {
     pub fn estimate(load: Load, nominal: Watts) -> Self {
         Self {
             // A huge load can overflow the product to infinity, which `Watts` doesn't allow.
-            watts: Watts((load.get() / 100.0 * nominal.get()).min(f64::MAX)),
+            // Multiply before dividing so that a whole-number result is exact. 55 * 900 / 100 is
+            // 495, but 0.55 * 900 is 495.00000000000006.
+            watts: Watts((load.get() * nominal.get() / 100.0).min(f64::MAX)),
             source: RealPowerSource::Estimated,
         }
     }
@@ -339,5 +341,11 @@ mod tests {
         let power = RealPower::estimate(Load::new(50.0).unwrap(), Watts::new(900.0).unwrap());
         assert_eq!(power.watts.get(), 450.0);
         assert_eq!(power.source, RealPowerSource::Estimated);
+    }
+
+    #[test]
+    fn estimated_real_power_is_exact_when_it_is_a_whole_number_of_watts() {
+        let power = RealPower::estimate(Load::new(55.0).unwrap(), Watts::new(900.0).unwrap());
+        assert_eq!(power.watts.get(), 495.0);
     }
 }

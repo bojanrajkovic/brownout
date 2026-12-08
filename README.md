@@ -3,8 +3,9 @@
 brownout monitors a UPS and shuts down the hosts it powers before the battery runs out. It's a
 replacement for [Network UPS Tools](https://networkupstools.org/) (NUT), written in Rust.
 
-It's early. The simulator, the shutdown policy, gRPC, and MQTT work. The USB HID driver is
-untested on a real UPS.
+It's early. The USB HID driver reads a real UPS and sends it commands. The simulator, the
+shutdown policy, gRPC, and MQTT work. Cutting power to the UPS's outlets at the end of a shutdown
+is untested on hardware.
 
 ## What it does
 
@@ -17,8 +18,8 @@ untested on a real UPS.
 
 ## Hardware
 
-brownout supports only the UPSes that its author owns. Today that's a CyberPower CP1500PFCLCD on
-USB.
+brownout supports only the UPS models that it has a dump of. Today that's a CyberPower
+CP1500PFCLCD on USB. To add yours, follow [Dumping a new UPS](docs/dumping-a-ups.md).
 
 ## Design
 

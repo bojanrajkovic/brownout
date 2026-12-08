@@ -279,12 +279,12 @@ that a simulated outage can't power the host off.
 
 ### Probe
 
-`brownout probe` reads the UPS once, without the server, and prints the decoded state.
-`brownout probe --dump <dir>` first writes the report descriptor to `<dir>/descriptor.bin` and
-each feature report to `<dir>/feature-<id>.bin`, where `<id>` is the report ID as two hex digits.
-Those files are the fixtures for the HID driver's tests. `brownout probe --config <file>` applies
-the `[[quirk]]` entries of a server config file, so you can check an entry before you restart
-the server.
+`brownout probe` reads the UPS once, without the server, and prints the decoded state. `brownout
+probe --dump <dir>` first writes the report descriptor to `<dir>/descriptor.bin` and each feature
+report to `<dir>/feature-<id>.bin`, where `<id>` is the report ID as two hex digits. Those files are
+the fixtures for the HID driver's tests, and [Dumping a new UPS](dumping-a-ups.md) explains how to
+make them. `brownout probe --config <file>` applies the `[[quirk]]` entries of a server config
+file, so you can check an entry before you restart the server.
 
 The UPS is the HID device that has a collection with a usage from the Power Device page.
 brownout reads one UPS, so it reports an error when the host has several. Stop any program that

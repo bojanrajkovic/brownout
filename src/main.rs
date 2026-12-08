@@ -5,7 +5,7 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use brownout::config::{ClientConfig, Config, DriverConfig, ServerConfig};
 use brownout::driver::Driver;
-use brownout::driver::hid::{fixture, usb};
+use brownout::driver::hid::{fixture, quirk, usb};
 use brownout::grpc::proto::run_command_request::Command as Requested;
 use brownout::grpc::proto::{BatteryTest, RunCommandRequest};
 use brownout::shutdown::{self, DryRunHost, KillPowerFlag, LocalHost};
@@ -53,7 +53,7 @@ async fn main() -> ExitCode {
         Command::Beeper { connect, state } => {
             send(connect, Requested::Beeper(matches!(state, OnOff::On))).await
         }
-        Command::Probe { dump } => probe(dump.as_deref()),
+        Command::Probe { dump, config } => probe(dump.as_deref(), config.as_deref()),
         Command::KillPower { flag } => kill_power(&flag),
     };
 
@@ -134,8 +134,17 @@ async fn show_status(args: ConnectArgs, follow: bool) -> anyhow::Result<()> {
 }
 
 /// Reads the UPS once and prints its state. If `dump` is set, it first writes the UPS's report
-/// descriptor and feature reports to the `dump` directory.
-fn probe(dump: Option<&Path>) -> anyhow::Result<()> {
+/// descriptor and feature reports to the `dump` directory. If `config` is set, it applies the
+/// `[[quirk]]` entries of the server config file at `config`.
+fn probe(dump: Option<&Path>, config: Option<&Path>) -> anyhow::Result<()> {
+    let configured = match config.map(Config::load).transpose()? {
+        Some(Config::Server(config)) => config.quirks,
+        Some(Config::Client(_)) => bail!(
+            "`probe --config` needs a server config file, but this file is a client config file"
+        ),
+        None => Vec::new(),
+    };
+
     let mut device = usb::find().context("can't find the UPS")?;
     if let Some(directory) = dump {
         let missing = fixture::dump(directory, &device.descriptor, &mut device.transport)?;
@@ -148,7 +157,7 @@ fn probe(dump: Option<&Path>) -> anyhow::Result<()> {
         }
     }
 
-    let mut driver = device.into_driver()?;
+    let mut driver = device.into_driver(&quirk::table(&configured))?;
     let state = driver.read().context("can't read the UPS")?;
     print!(
         "{}",
@@ -164,7 +173,8 @@ fn probe(dump: Option<&Path>) -> anyhow::Result<()> {
 /// Sends the outlet command to the UPS that the flag file identifies.
 fn kill_power(flag: &Path) -> anyhow::Result<()> {
     let flag = KillPowerFlag::read(flag)?;
-    let open = || usb::find()?.into_driver();
+    // The outlet command writes a delay, and a quirk changes only readings.
+    let open = || usb::find()?.into_driver(&[]);
 
     shutdown::kill_power(&flag, open, KILL_POWER_RETRY, KILL_POWER_GIVE_UP_AFTER)
         .context("can't send the outlet command")?;

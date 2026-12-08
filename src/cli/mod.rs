@@ -55,6 +55,10 @@ pub enum Command {
         /// as test fixtures
         #[arg(long, value_name = "DIR")]
         dump: Option<PathBuf>,
+
+        /// Apply the `[[quirk]]` entries of this server config file
+        #[arg(long, value_name = "FILE")]
+        config: Option<PathBuf>,
     },
 }
 

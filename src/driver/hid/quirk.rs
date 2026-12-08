@@ -1,0 +1,275 @@
+//! Fixes for the readings of UPSes whose reports don't follow the HID Power Device spec.
+
+use std::collections::BTreeSet;
+
+use serde::Deserialize;
+
+use super::layout::Key;
+use crate::model::DeviceIdentity;
+
+/// The fixes for the UPSes that match a vendor ID, and optionally a product ID and a model.
+///
+/// A quirk can match on the model because a vendor can use one product ID for many models.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "RawQuirk")]
+pub struct Quirk {
+    pub vendor_id: u16,
+    pub product_id: Option<u16>,
+    /// A quirk with a model matches only a UPS that reports exactly this model string.
+    pub model: Option<String>,
+    /// At least one fix, and at most one fix for each value.
+    pub fixes: Vec<Fix>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawQuirk {
+    vendor_id: u16,
+    product_id: Option<u16>,
+    model: Option<String>,
+    fixes: Vec<Fix>,
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum InvalidQuirk {
+    #[error("a quirk needs at least one fix")]
+    NoFixes,
+    #[error("a quirk has two fixes for one value")]
+    TwoFixesForOneValue,
+}
+
+impl TryFrom<RawQuirk> for Quirk {
+    type Error = InvalidQuirk;
+
+    fn try_from(raw: RawQuirk) -> Result<Self, InvalidQuirk> {
+        if raw.fixes.is_empty() {
+            return Err(InvalidQuirk::NoFixes);
+        }
+        let values: BTreeSet<Key> = raw.fixes.iter().map(|fix| fix.key()).collect();
+        if values.len() != raw.fixes.len() {
+            return Err(InvalidQuirk::TwoFixesForOneValue);
+        }
+
+        Ok(Self {
+            vendor_id: raw.vendor_id,
+            product_id: raw.product_id,
+            model: raw.model,
+            fixes: raw.fixes,
+        })
+    }
+}
+
+impl Quirk {
+    /// Returns how specific this quirk is, or `None` if the quirk doesn't match the UPS. The
+    /// values order by specificity: a quirk with a model is more specific than a quirk with only
+    /// a product ID.
+    fn specificity(&self, identity: &DeviceIdentity) -> Option<(bool, bool)> {
+        let matches = self.vendor_id == identity.vendor_id
+            && self.product_id.is_none_or(|id| id == identity.product_id)
+            && self
+                .model
+                .as_ref()
+                .is_none_or(|model| *model == identity.model);
+
+        matches.then_some((self.model.is_some(), self.product_id.is_some()))
+    }
+}
+
+/// One correction that a quirk applies to a UPS's readings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(tag = "fix", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Fix {
+    /// Multiplies a voltage by `factor`, for a UPS whose descriptor specifies the wrong scale.
+    Scale { value: Voltage, factor: Factor },
+}
+
+impl Fix {
+    /// Returns the value that this fix changes.
+    pub(super) fn key(self) -> Key {
+        match self {
+            Self::Scale { value, .. } => value.key(),
+        }
+    }
+}
+
+/// A voltage that a UPS reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Voltage {
+    BatteryVoltage,
+    InputVoltage,
+    OutputVoltage,
+    LowTransferVoltage,
+    HighTransferVoltage,
+}
+
+impl Voltage {
+    fn key(self) -> Key {
+        match self {
+            Self::BatteryVoltage => Key::BatteryVoltage,
+            Self::InputVoltage => Key::InputVoltage,
+            Self::OutputVoltage => Key::OutputVoltage,
+            Self::LowTransferVoltage => Key::LowVoltageTransfer,
+            Self::HighTransferVoltage => Key::HighVoltageTransfer,
+        }
+    }
+}
+
+/// A finite number above zero that a `scale` fix multiplies a reading by.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(try_from = "f64")]
+pub struct Factor(f64);
+
+// A factor is never NaN, so equality is reflexive.
+impl Eq for Factor {}
+
+impl Factor {
+    #[must_use]
+    pub fn get(self) -> f64 {
+        self.0
+    }
+}
+
+#[derive(Debug, thiserror::Error, PartialEq)]
+#[error("a factor must be a finite number above zero, but it is {0}")]
+pub struct InvalidFactor(f64);
+
+impl TryFrom<f64> for Factor {
+    type Error = InvalidFactor;
+
+    fn try_from(factor: f64) -> Result<Self, InvalidFactor> {
+        if factor.is_finite() && factor > 0.0 {
+            Ok(Self(factor))
+        } else {
+            Err(InvalidFactor(factor))
+        }
+    }
+}
+
+/// Returns the quirks that ship with brownout.
+///
+/// Each quirk has a test that reads recorded reports from the UPS it matches.
+fn built_in() -> Vec<Quirk> {
+    Vec::new()
+}
+
+/// Returns the built-in quirks followed by `configured`, which are the `[[quirk]]` entries of the
+/// config file. When two entries are equally specific, [`select`] returns the later entry's
+/// fixes, so a configured entry overrides a built-in entry.
+#[must_use]
+pub fn table(configured: &[Quirk]) -> Vec<Quirk> {
+    let mut table = built_in();
+    table.extend_from_slice(configured);
+
+    table
+}
+
+/// Returns the fixes of the most specific entry that matches the UPS. If several entries are
+/// equally specific, the last one applies. The fixes of the other matching entries don't apply.
+/// Returns an empty slice unless an entry matches the UPS.
+#[must_use]
+pub fn select<'a>(table: &'a [Quirk], identity: &DeviceIdentity) -> &'a [Fix] {
+    table
+        .iter()
+        .filter_map(|quirk| Some((quirk.specificity(identity)?, quirk)))
+        // `max_by_key` returns the last of several equal entries.
+        .max_by_key(|(specificity, _)| *specificity)
+        .map_or(&[], |(_, quirk)| &quirk.fixes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn identity() -> DeviceIdentity {
+        DeviceIdentity {
+            vendor_id: 0x0764,
+            product_id: 0x0501,
+            model: "CP1500PFCLCD".to_owned(),
+            serial: None,
+        }
+    }
+
+    fn scale(factor: f64) -> Vec<Fix> {
+        vec![Fix::Scale {
+            value: Voltage::BatteryVoltage,
+            factor: Factor::try_from(factor).unwrap(),
+        }]
+    }
+
+    fn quirk(product_id: Option<u16>, model: Option<&str>, factor: f64) -> Quirk {
+        Quirk {
+            vendor_id: 0x0764,
+            product_id,
+            model: model.map(str::to_owned),
+            fixes: scale(factor),
+        }
+    }
+
+    #[test]
+    fn the_most_specific_entry_applies_wherever_it_is_in_the_table() {
+        let vendor = quirk(None, None, 2.0);
+        let product = quirk(Some(0x0501), None, 3.0);
+        let model = quirk(Some(0x0501), Some("CP1500PFCLCD"), 4.0);
+
+        for table in [
+            [vendor.clone(), product.clone(), model.clone()],
+            [model, product, vendor],
+        ] {
+            assert_eq!(select(&table, &identity()), scale(4.0));
+        }
+    }
+
+    #[test]
+    fn the_last_of_two_equally_specific_entries_applies() {
+        let table = [
+            quirk(Some(0x0501), None, 2.0),
+            quirk(Some(0x0501), None, 3.0),
+        ];
+
+        assert_eq!(select(&table, &identity()), scale(3.0));
+    }
+
+    #[test]
+    fn an_entry_for_another_vendor_product_or_model_is_skipped() {
+        let other_vendor = Quirk {
+            vendor_id: 0x051D,
+            ..quirk(None, None, 2.0)
+        };
+        let table = [
+            other_vendor,
+            quirk(Some(0x0601), None, 3.0),
+            quirk(Some(0x0501), Some("CP1000PFCLCD"), 4.0),
+        ];
+
+        assert_eq!(select(&table, &identity()), []);
+    }
+
+    #[test]
+    fn a_quirk_without_fixes_or_with_two_fixes_for_one_value_is_invalid() {
+        let parse = |fixes: &str| {
+            toml::from_str::<Quirk>(&format!(
+                "vendor_id = 0x0764
+fixes = [{fixes}]"
+            ))
+            .unwrap_err()
+            .message()
+            .to_owned()
+        };
+        let fix = r#"{ fix = "scale", value = "battery_voltage", factor = 2 }"#;
+
+        assert_eq!(parse(""), "a quirk needs at least one fix");
+        assert_eq!(
+            parse(&format!("{fix}, {fix}")),
+            "a quirk has two fixes for one value"
+        );
+    }
+
+    #[test]
+    fn a_factor_is_a_finite_number_above_zero() {
+        assert!(Factor::try_from(1.5).is_ok());
+        for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(Factor::try_from(invalid).is_err());
+        }
+    }
+}

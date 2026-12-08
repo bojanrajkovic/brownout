@@ -6,6 +6,7 @@ use std::io;
 use hidapi::{HidApi, HidDevice, MAX_REPORT_DESCRIPTOR_SIZE};
 use hut::{AsUsagePage, Power};
 
+use super::quirk::Quirk;
 use super::{HidDriver, Transport};
 use crate::driver::DriverError;
 use crate::model::DeviceIdentity;
@@ -40,13 +41,14 @@ pub struct Device {
 }
 
 impl Device {
-    /// Builds the driver that reads this UPS.
+    /// Builds the driver that reads this UPS, with the fixes of the entry in `quirks` that
+    /// matches it.
     ///
     /// # Errors
     ///
     /// Returns [`DriverError::Descriptor`] if brownout can't use the UPS's report descriptor.
-    pub fn into_driver(self) -> Result<HidDriver<UsbTransport>, DriverError> {
-        HidDriver::new(self.identity, &self.descriptor, self.transport)
+    pub fn into_driver(self, quirks: &[Quirk]) -> Result<HidDriver<UsbTransport>, DriverError> {
+        HidDriver::new(self.identity, &self.descriptor, self.transport, quirks)
     }
 }
 

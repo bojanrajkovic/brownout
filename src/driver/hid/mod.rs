@@ -2,14 +2,16 @@
 
 use std::io;
 
-use tracing::debug;
+use tracing::{debug, info};
 
 use self::layout::{Key, Layout, Reports};
+use self::quirk::Quirk;
 use super::{Driver, DriverError};
 use crate::model::{BatteryTest, Command, DeviceIdentity, UpsState};
 
 pub mod fixture;
 pub mod layout;
+pub mod quirk;
 #[cfg(test)]
 mod testing;
 pub mod usb;
@@ -42,7 +44,8 @@ pub struct HidDriver<T> {
 
 impl<T: Transport> HidDriver<T> {
     /// Builds a driver for the device that `transport` exchanges reports with. `descriptor` is the
-    /// device's report descriptor.
+    /// device's report descriptor. The driver applies the fixes of the entry in `quirks` that
+    /// matches the device.
     ///
     /// # Errors
     ///
@@ -52,10 +55,16 @@ impl<T: Transport> HidDriver<T> {
         identity: DeviceIdentity,
         descriptor: &[u8],
         transport: T,
+        quirks: &[Quirk],
     ) -> Result<Self, DriverError> {
+        let fixes = quirk::select(quirks, &identity);
+        if !fixes.is_empty() {
+            info!(ups = %identity, ?fixes, "applying a quirk to the UPS's readings");
+        }
+
         Ok(Self {
+            layout: Layout::parse(descriptor)?.with_fixes(fixes),
             identity,
-            layout: Layout::parse(descriptor)?,
             transport,
         })
     }
@@ -143,7 +152,7 @@ mod tests {
     }
 
     fn driver(transport: FakeTransport) -> HidDriver<FakeTransport> {
-        HidDriver::new(identity(), &testing::descriptor(), transport).unwrap()
+        HidDriver::new(identity(), &testing::descriptor(), transport, &[]).unwrap()
     }
 
     #[test]
@@ -213,18 +222,18 @@ mod tests {
     }
 
     /// Builds a driver from the files that `brownout probe --dump` wrote for a real UPS.
-    fn recorded(model: &str) -> HidDriver<FakeTransport> {
+    fn recorded(model: &str, quirks: &[Quirk]) -> HidDriver<FakeTransport> {
         let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures")
             .join(model);
         let (descriptor, reports) = fixture::load(&directory);
 
-        HidDriver::new(identity(), &descriptor, FakeTransport::new(reports)).unwrap()
+        HidDriver::new(identity(), &descriptor, FakeTransport::new(reports), quirks).unwrap()
     }
 
     #[test]
     fn the_driver_reads_a_cyberpower_cp1500pfclcd() {
-        let mut driver = recorded("cyberpower-cp1500pfclcd");
+        let mut driver = recorded("cyberpower-cp1500pfclcd", &[]);
 
         let state = driver.read().unwrap();
 
@@ -256,7 +265,7 @@ mod tests {
 
     #[test]
     fn the_driver_sends_a_cyberpower_cp1500pfclcd_its_shutdown_delay_in_minutes() {
-        let mut driver = recorded("cyberpower-cp1500pfclcd");
+        let mut driver = recorded("cyberpower-cp1500pfclcd", &[]);
 
         driver
             .command(Command::ShutdownReturn {
@@ -269,8 +278,26 @@ mod tests {
     }
 
     #[test]
+    fn a_scale_fix_multiplies_only_the_voltage_that_value_selects() {
+        let quirk: Quirk = toml::from_str(
+            r#"
+            vendor_id = 0x1234
+            model = "Made-up UPS"
+            fixes = [{ fix = "scale", value = "battery_voltage", factor = 1.5 }]
+            "#,
+        )
+        .unwrap();
+        let mut driver = recorded("cyberpower-cp1500pfclcd", &[quirk]);
+
+        let state = driver.read().unwrap();
+
+        assert_eq!(state.battery_voltage, Some(Volts::new(36.0).unwrap()));
+        assert_eq!(state.input_voltage, Some(Volts::new(119.0).unwrap()));
+    }
+
+    #[test]
     fn a_shutdown_delay_rounds_up_to_the_next_step_of_the_field() {
-        let mut driver = recorded("cyberpower-cp1500pfclcd");
+        let mut driver = recorded("cyberpower-cp1500pfclcd", &[]);
 
         driver
             .command(Command::ShutdownReturn {
@@ -290,6 +317,7 @@ mod tests {
             identity(),
             &testing::status_descriptor(0xD0),
             FakeTransport::new(testing::on_mains()),
+            &[],
         )
         .unwrap();
 

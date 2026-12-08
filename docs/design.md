@@ -203,6 +203,44 @@ The UPS counts the outlet delay in steps, and the descriptor gives the length of
 driver converts the delay to steps and rounds up. If it rounded to the nearest step, a UPS with a
 one-minute step would read a 20-second delay as zero and cut the power at once.
 
+### Quirks
+
+Some UPSes report values that don't follow the spec. A quirk lists the fixes for the UPSes that it
+matches:
+
+```toml
+[[quirk]]
+vendor_id = 0x0764
+product_id = 0x0501    # optional
+model = "CP1000PFCLCD" # optional, compared exactly with the model that the UPS reports
+fixes = [{ fix = "scale", value = "battery_voltage", factor = 1.5 }]
+```
+
+A quirk matches a UPS by vendor ID and, optionally, by product ID and model. A vendor can use one
+product ID for many models, so a quirk can also match on the model. CyberPower, for example, uses
+0764:0501 for many of its UPSes.
+
+brownout applies the fixes of the most specific quirk that matches, and only of that quirk. A
+quirk with a model is more specific than a quirk with only a product ID. A quirk has at least one
+fix, and at most one fix for each value. Quirks apply to the HID driver, and the simulator ignores
+them.
+
+brownout has a built-in table of quirks, which has no entries yet. Each built-in quirk has a test
+that reads recorded reports from the UPS it matches. brownout adds the `[[quirk]]` entries in a
+server config file to the table, so you can fix a new UPS's readings without waiting for a
+release. When a `[[quirk]]` entry and a built-in quirk are equally specific, the `[[quirk]]`
+entry applies.
+
+The `Fix` enum lists the fixes:
+
+| `fix` | Keys | Effect |
+| --- | --- | --- |
+| `scale` | `value`, `factor` | Multiplies a voltage by `factor`, which must be above zero |
+
+Add a `Fix` variant when a real UPS needs a fix that the enum doesn't have. For `scale`, `value`
+is `battery_voltage`, `input_voltage`, `output_voltage`, `low_transfer_voltage`, or
+`high_transfer_voltage`.
+
 ### Simulator
 
 `SimDriver` replays a scenario file, which is a timeline of state changes:
@@ -237,7 +275,9 @@ that a simulated outage can't power the host off.
 `brownout probe` reads the UPS once, without the server, and prints the decoded state.
 `brownout probe --dump <dir>` first writes the report descriptor to `<dir>/descriptor.bin` and
 each feature report to `<dir>/feature-<id>.bin`, where `<id>` is the report ID as two hex digits.
-Those files are the fixtures for the HID driver's tests.
+Those files are the fixtures for the HID driver's tests. `brownout probe --config <file>` applies
+the `[[quirk]]` entries of a server config file, so you can check an entry before you restart
+the server.
 
 The UPS is the HID device that has a collection with a usage from the Power Device page.
 brownout reads one UPS, so it reports an error when the host has several. Stop any program that
@@ -671,7 +711,7 @@ for the unit.
 |---|---|
 | `src/model.rs` | The UPS model and commands |
 | `src/config.rs` | TOML parsing and validation |
-| `src/driver/` | The `Driver` trait, `HidDriver`, and `SimDriver` |
+| `src/driver/` | The `Driver` trait, `HidDriver`, `SimDriver`, and quirks |
 | `src/policy.rs` | The shutdown state machine |
 | `src/server.rs` | Server mode: passes readings to the policy and carries out its actions |
 | `src/client.rs` | Client mode: watches the server and powers the host off |

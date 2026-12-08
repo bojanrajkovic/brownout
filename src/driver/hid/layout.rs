@@ -12,6 +12,8 @@ use hidreport::{Field, Report, ReportDescriptor, VariableField};
 use hut::{AsUsage, BatterySystem, Power};
 use thiserror::Error;
 
+use super::quirk::Fix;
+
 use crate::model::{
     Alarms, ChargeState, Load, Percent, PowerSource, RealPower, RealPowerSource, SelfTestResult,
     UpsState, Volts, Watts,
@@ -329,6 +331,8 @@ pub struct Layout {
     items: BTreeMap<Key, Item>,
     /// The length of each feature report in bytes, including its ID byte.
     lengths: BTreeMap<u8, usize>,
+    /// The factor that a quirk multiplies each reading by.
+    factors: BTreeMap<Key, f64>,
 }
 
 impl Layout {
@@ -374,7 +378,25 @@ impl Layout {
             return Err(LayoutError::NotAUps);
         }
 
-        Ok(Self { items, lengths })
+        Ok(Self {
+            items,
+            lengths,
+            factors: BTreeMap::new(),
+        })
+    }
+
+    /// Returns a layout that applies a quirk's `fixes` to the values it reads.
+    #[must_use]
+    pub fn with_fixes(mut self, fixes: &[Fix]) -> Self {
+        for fix in fixes {
+            match *fix {
+                Fix::Scale { factor, .. } => {
+                    self.factors.insert(fix.key(), factor.get());
+                }
+            }
+        }
+
+        self
     }
 
     /// Returns the ID and the length in bytes of each report that a poll reads.
@@ -416,7 +438,14 @@ impl Layout {
     fn value(&self, key: Key, reports: &Reports) -> Option<f64> {
         let item = self.items.get(&key)?;
 
-        item.read(reports.get(&item.report)?)
+        let value = item.read(reports.get(&item.report)?)?;
+
+        Some(match self.factors.get(&key) {
+            // Rounding to a millivolt removes the error of the multiplication, so that 13.6 V
+            // times 1.5 is 20.4 V.
+            Some(factor) => (value * factor * 1000.0).round() / 1000.0,
+            None => value,
+        })
     }
 
     /// Builds the UPS's state from the reports of one poll.

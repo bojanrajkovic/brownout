@@ -10,7 +10,8 @@ use tokio::sync::{mpsc, watch};
 use tracing::{error, info, warn};
 
 use crate::config::{DriverConfig, Grpc, Mqtt, ServerConfig, UpsKey};
-use crate::driver::hid;
+use crate::driver::hid::quirk::Quirk;
+use crate::driver::hid::{self, quirk};
 use crate::driver::sim::{Scenario, SimDriver};
 use crate::driver::thread::{self, Handle};
 use crate::grpc::listen;
@@ -77,7 +78,7 @@ pub async fn run(
     let Handle {
         mut readings,
         commands,
-    } = start_driver(&config.ups.driver, options.poll_interval)?;
+    } = start_driver(&config.ups.driver, &config.quirks, options.poll_interval)?;
 
     telemetry::observe_ups(&config.ups_key, &readings);
 
@@ -278,10 +279,15 @@ fn check_readings(
     }
 }
 
-fn start_driver(driver: &DriverConfig, poll_interval: Duration) -> Result<Handle, ServerError> {
+fn start_driver(
+    driver: &DriverConfig,
+    quirks: &[Quirk],
+    poll_interval: Duration,
+) -> Result<Handle, ServerError> {
     match driver {
         DriverConfig::Hid => {
-            let open = || hid::usb::find()?.into_driver();
+            let quirks = quirk::table(quirks);
+            let open = move || hid::usb::find()?.into_driver(&quirks);
 
             thread::spawn(open, poll_interval).map_err(ServerError::StartThread)
         }

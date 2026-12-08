@@ -15,6 +15,7 @@ use std::{fs, io};
 use serde::Deserialize;
 use thiserror::Error;
 
+use crate::driver::hid::quirk::Quirk;
 use crate::grpc::client::ServerUrl;
 use crate::grpc::permissions::PermissionMap;
 use crate::mqtt::BrokerUrl;
@@ -72,6 +73,8 @@ pub struct ServerConfig {
     pub grpc: Option<Grpc>,
     /// The MQTT broker. The server publishes over MQTT only when the file has an `[mqtt]` table.
     pub mqtt: Option<Mqtt>,
+    /// The `[[quirk]]` entries, which brownout adds to its built-in quirks.
+    pub quirks: Vec<Quirk>,
 }
 
 impl FromStr for ServerConfig {
@@ -95,6 +98,8 @@ pub enum Invalid {
     BothModes,
     #[error("the `[{0}]` table applies only to server mode")]
     ServerTable(&'static str),
+    #[error("`[[quirk]]` entries apply only to server mode")]
+    ServerQuirk,
     #[error("expected a server's config, but the file has a `[client]` table")]
     NotServer,
     #[error("the file needs a `[shutdown]` table")]
@@ -131,6 +136,8 @@ struct RawConfig {
     shutdown: Option<Shutdown>,
     grpc: Option<Grpc>,
     mqtt: Option<Mqtt>,
+    #[serde(default)]
+    quirk: Vec<Quirk>,
     client: Option<ClientConfig>,
 }
 
@@ -150,6 +157,8 @@ impl TryFrom<RawConfig> for Config {
             Err(Invalid::ServerTable("grpc"))
         } else if raw.mqtt.is_some() {
             Err(Invalid::ServerTable("mqtt"))
+        } else if !raw.quirk.is_empty() {
+            Err(Invalid::ServerQuirk)
         } else {
             Ok(Self::Client(client))
         }
@@ -178,6 +187,7 @@ fn server(raw: RawConfig) -> Result<ServerConfig, Invalid> {
             shutdown: raw.shutdown.ok_or(Invalid::NoShutdown)?,
             grpc: raw.grpc,
             mqtt: raw.mqtt,
+            quirks: raw.quirk,
         }),
         (None, _) => Err(Invalid::NoMode),
         (Some(_), count) => Err(Invalid::ManyUpses(count)),
@@ -503,6 +513,7 @@ impl TryFrom<RawShutdown> for Shutdown {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::driver::hid::quirk::{Factor, Fix, Voltage};
     use crate::grpc::permissions::Permissions;
 
     const UPS: &str = r#"
@@ -557,6 +568,7 @@ mod tests {
                 },
                 grpc: None,
                 mqtt: None,
+                quirks: Vec::new(),
             }
         );
     }
@@ -677,6 +689,46 @@ mod tests {
                 "a UPS's `name` must not be blank"
             );
         }
+    }
+
+    #[test]
+    fn a_file_with_a_quirk_entry_parses_into_a_quirk() {
+        let quirk = r#"
+            [[quirk]]
+            vendor_id = 0x0764
+            product_id = 0x0501
+            model = "CP1000PFCLCD"
+            fixes = [{ fix = "scale", value = "battery_voltage", factor = 1.5 }]
+        "#;
+
+        let config = parse(&[UPS, SHUTDOWN, quirk]).unwrap();
+
+        assert_eq!(
+            config.quirks,
+            [Quirk {
+                vendor_id: 0x0764,
+                product_id: Some(0x0501),
+                model: Some("CP1000PFCLCD".to_owned()),
+                fixes: vec![Fix::Scale {
+                    value: Voltage::BatteryVoltage,
+                    factor: Factor::try_from(1.5).unwrap(),
+                }],
+            }]
+        );
+    }
+
+    #[test]
+    fn a_quirk_with_a_factor_of_zero_is_invalid() {
+        let quirk = r#"
+            [[quirk]]
+            vendor_id = 0x0764
+            fixes = [{ fix = "scale", value = "battery_voltage", factor = 0 }]
+        "#;
+
+        assert_eq!(
+            error(&[UPS, SHUTDOWN, quirk]),
+            "a factor must be a finite number above zero, but it is 0"
+        );
     }
 
     #[test]

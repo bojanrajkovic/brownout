@@ -27,19 +27,22 @@ The rest of this document covers each part, in the order that data flows through
 ## Configuration
 
 Each host has one TOML file, `/etc/brownout/brownout.toml`. brownout validates the file at startup.
-If a key is invalid, brownout exits with an error that includes the key. A `[server]` table selects server mode, and a
-`[client]` table selects client mode. Durations use `humantime` syntax, such as `"120s"`.
+If a key is invalid or unknown, brownout exits with an error that includes the key. Durations use
+`humantime` syntax, such as `"120s"`.
 
-In server mode, each UPS has its own `[ups.<key>]` table:
+A file with a `[ups.<key>]` table selects server mode, and a file with a `[client]` table selects
+client mode. A file with both, or with neither, is invalid.
+
+A server's file has one `[ups.<key>]` table, because brownout reads one UPS:
 
 ```toml
 [ups.rack]
 name = "Rack UPS" # display name
-driver = "hid"
+driver = "hid"    # or "sim", which also needs a `scenario` path
 ```
 
-The key, `rack` here, identifies the UPS in MQTT topics and Home Assistant unique IDs. Changing
-`name` changes only what people see.
+The key, `rack` here, identifies the UPS in MQTT topics and Home Assistant unique IDs. It may
+contain lowercase letters, digits, `-`, and `_`. Changing `name` changes only what people see.
 
 brownout reads each secret from a separate file. A key that ends in `_file`, such as
 `password_file`, sets the path to that file.
@@ -210,8 +213,9 @@ client_grace        = "90s"  # longest wait for clients to disconnect
 outlet_off_after    = "60s"  # delay between the outlet command and the UPS cutting its outlets
 ```
 
-At least one of `on_battery_for` and `runtime_below` is required, and `lost_on_battery_for`
-defaults to 30 seconds. brownout protects the triggers against bad UPS data in three ways:
+At least one of `on_battery_for` and `runtime_below` is required. `lost_on_battery_for` defaults
+to 30 seconds. `client_grace` and `outlet_off_after` are required. Only `client_grace` may be zero.
+brownout protects the triggers against bad UPS data in three ways:
 
 - `runtime_below` fires only after three consecutive readings below the threshold, because a UPS
   can report one wrong value and a shutdown can't be cancelled.

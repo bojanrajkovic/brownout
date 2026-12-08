@@ -2,6 +2,7 @@
 //!
 //! `docs/design.md` describes how the parts fit together.
 
+pub mod config;
 pub mod driver;
 pub mod model;
 pub mod policy;

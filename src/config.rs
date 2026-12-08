@@ -1,0 +1,463 @@
+//! Parses and validates the TOML config file.
+//!
+//! Each public type deserializes through a private type that has the same keys as its TOML table.
+//! The conversion from the private type to the public type validates what deserializing can't
+//! check, such as a `[shutdown]` table that has neither trigger.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::time::Duration;
+use std::{fs, io};
+
+use serde::Deserialize;
+use thiserror::Error;
+
+use crate::policy::{ShutdownPolicy, Triggers};
+
+/// Why brownout couldn't load its config file.
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("can't read {}", path.display())]
+    Read { path: PathBuf, source: io::Error },
+    #[error("{} is invalid", path.display())]
+    Parse {
+        path: PathBuf,
+        source: Box<toml::de::Error>,
+    },
+}
+
+/// The config of a host in server mode.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "RawServerConfig")]
+pub struct ServerConfig {
+    pub ups_key: UpsKey,
+    pub ups: Ups,
+    pub shutdown: Shutdown,
+}
+
+impl ServerConfig {
+    /// Reads and validates the config file at `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError`] if brownout can't read the file, or if the file is invalid.
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        let text = fs::read_to_string(path).map_err(|source| ConfigError::Read {
+            path: path.to_owned(),
+            source,
+        })?;
+
+        text.parse().map_err(|source| ConfigError::Parse {
+            path: path.to_owned(),
+            source: Box::new(source),
+        })
+    }
+}
+
+impl FromStr for ServerConfig {
+    type Err = toml::de::Error;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        toml::from_str(text)
+    }
+}
+
+/// Why brownout rejects a config file whose TOML syntax is valid.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum Invalid {
+    #[error("the file needs a `[ups.<key>]` table")]
+    NoUps,
+    #[error("the file needs a `[shutdown]` table")]
+    NoShutdown,
+    #[error("brownout reads one UPS, but the file has {0} `[ups.<key>]` tables")]
+    ManyUpses(usize),
+    #[error(
+        "`{0}` isn't a valid UPS key: a key is one or more lowercase letters, digits, `-`, or `_`"
+    )]
+    UpsKey(String),
+    #[error("`driver = \"sim\"` needs a `scenario` key")]
+    SimWithoutScenario,
+    #[error("the `scenario` key applies only to `driver = \"sim\"`")]
+    ScenarioWithoutSim,
+    #[error("`[shutdown]` needs `on_battery_for`, `runtime_below`, or both")]
+    NoTrigger,
+    #[error("`{0}` must be longer than zero")]
+    Zero(&'static str),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawServerConfig {
+    #[serde(default)]
+    ups: BTreeMap<UpsKey, Ups>,
+    shutdown: Option<Shutdown>,
+}
+
+impl TryFrom<RawServerConfig> for ServerConfig {
+    type Error = Invalid;
+
+    fn try_from(raw: RawServerConfig) -> Result<Self, Invalid> {
+        let count = raw.ups.len();
+        let mut upses = raw.ups.into_iter();
+        match (upses.next(), count) {
+            (Some((ups_key, ups)), 1) => Ok(Self {
+                ups_key,
+                ups,
+                shutdown: raw.shutdown.ok_or(Invalid::NoShutdown)?,
+            }),
+            (None, _) => Err(Invalid::NoUps),
+            (Some(_), count) => Err(Invalid::ManyUpses(count)),
+        }
+    }
+}
+
+/// The `<key>` of a `[ups.<key>]` table. It identifies the UPS in MQTT topics and Home Assistant
+/// unique IDs, so it's limited to characters that are safe in both.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(try_from = "String")]
+pub struct UpsKey(String);
+
+impl UpsKey {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for UpsKey {
+    type Error = Invalid;
+
+    fn try_from(key: String) -> Result<Self, Invalid> {
+        let valid = !key.is_empty()
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
+        if valid {
+            Ok(Self(key))
+        } else {
+            Err(Invalid::UpsKey(key))
+        }
+    }
+}
+
+impl fmt::Display for UpsKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// One `[ups.<key>]` table.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "RawUps")]
+pub struct Ups {
+    /// The name that people see, for example in Home Assistant.
+    pub name: String,
+    pub driver: DriverConfig,
+}
+
+/// Which driver reads a UPS, and that driver's settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DriverConfig {
+    Hid,
+    Sim { scenario: PathBuf },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DriverName {
+    Hid,
+    Sim,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawUps {
+    name: String,
+    driver: DriverName,
+    scenario: Option<PathBuf>,
+}
+
+impl TryFrom<RawUps> for Ups {
+    type Error = Invalid;
+
+    fn try_from(raw: RawUps) -> Result<Self, Invalid> {
+        let driver = match (raw.driver, raw.scenario) {
+            (DriverName::Hid, None) => DriverConfig::Hid,
+            (DriverName::Sim, Some(scenario)) => DriverConfig::Sim { scenario },
+            (DriverName::Hid, Some(_)) => return Err(Invalid::ScenarioWithoutSim),
+            (DriverName::Sim, None) => return Err(Invalid::SimWithoutScenario),
+        };
+
+        Ok(Self {
+            name: raw.name,
+            driver,
+        })
+    }
+}
+
+/// The `[shutdown]` table.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "RawShutdown")]
+pub struct Shutdown {
+    pub policy: ShutdownPolicy,
+    /// The time from the outlet command until the UPS cuts power to its outlets.
+    pub outlet_off_after: Duration,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawShutdown {
+    #[serde(default, with = "humantime_serde")]
+    on_battery_for: Option<Duration>,
+    #[serde(default, with = "humantime_serde")]
+    runtime_below: Option<Duration>,
+    #[serde(default = "default_lost_on_battery_for", with = "humantime_serde")]
+    lost_on_battery_for: Duration,
+    #[serde(with = "humantime_serde")]
+    client_grace: Duration,
+    #[serde(with = "humantime_serde")]
+    outlet_off_after: Duration,
+}
+
+fn default_lost_on_battery_for() -> Duration {
+    Duration::from_secs(30)
+}
+
+impl TryFrom<RawShutdown> for Shutdown {
+    type Error = Invalid;
+
+    fn try_from(raw: RawShutdown) -> Result<Self, Invalid> {
+        // A zero `runtime_below` never fires, and a zero for any of the others acts with no
+        // delay at all. `client_grace` may be zero: the server then doesn't wait for clients.
+        let must_be_longer_than_zero = [
+            ("on_battery_for", raw.on_battery_for),
+            ("runtime_below", raw.runtime_below),
+            ("lost_on_battery_for", Some(raw.lost_on_battery_for)),
+            ("outlet_off_after", Some(raw.outlet_off_after)),
+        ];
+        for (key, value) in must_be_longer_than_zero {
+            if value.is_some_and(|value| value.is_zero()) {
+                return Err(Invalid::Zero(key));
+            }
+        }
+
+        let triggers = match (raw.on_battery_for, raw.runtime_below) {
+            (Some(on_battery_for), Some(runtime_below)) => Triggers::Both {
+                on_battery_for,
+                runtime_below,
+            },
+            (Some(on_battery_for), None) => Triggers::OnBatteryFor(on_battery_for),
+            (None, Some(runtime_below)) => Triggers::RuntimeBelow(runtime_below),
+            (None, None) => return Err(Invalid::NoTrigger),
+        };
+
+        Ok(Self {
+            policy: ShutdownPolicy {
+                triggers,
+                lost_on_battery_for: raw.lost_on_battery_for,
+                client_grace: raw.client_grace,
+            },
+            outlet_off_after: raw.outlet_off_after,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const UPS: &str = r#"
+        [ups.rack]
+        name = "Rack UPS"
+        driver = "hid"
+    "#;
+
+    const SHUTDOWN: &str = r#"
+        [shutdown]
+        on_battery_for = "120s"
+        runtime_below = "300s"
+        client_grace = "90s"
+        outlet_off_after = "60s"
+    "#;
+
+    fn secs(seconds: u64) -> Duration {
+        Duration::from_secs(seconds)
+    }
+
+    fn parse(parts: &[&str]) -> Result<ServerConfig, toml::de::Error> {
+        parts.concat().parse()
+    }
+
+    /// Parses a file that must be invalid, and returns the error's message.
+    fn error(parts: &[&str]) -> String {
+        parse(parts).unwrap_err().message().to_owned()
+    }
+
+    #[test]
+    fn a_complete_file_parses() {
+        let config = parse(&[UPS, SHUTDOWN]).unwrap();
+
+        assert_eq!(
+            config,
+            ServerConfig {
+                ups_key: UpsKey("rack".to_owned()),
+                ups: Ups {
+                    name: "Rack UPS".to_owned(),
+                    driver: DriverConfig::Hid,
+                },
+                shutdown: Shutdown {
+                    policy: ShutdownPolicy {
+                        triggers: Triggers::Both {
+                            on_battery_for: secs(120),
+                            runtime_below: secs(300),
+                        },
+                        lost_on_battery_for: secs(30),
+                        client_grace: secs(90),
+                    },
+                    outlet_off_after: secs(60),
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn one_trigger_is_enough() {
+        let only = |trigger: &str| {
+            let shutdown = format!(
+                "[shutdown]\n{trigger}\nclient_grace = \"90s\"\noutlet_off_after = \"60s\"\n"
+            );
+            parse(&[UPS, &shutdown]).unwrap().shutdown.policy.triggers
+        };
+
+        assert_eq!(
+            only(r#"on_battery_for = "2m""#),
+            Triggers::OnBatteryFor(secs(120))
+        );
+        assert_eq!(
+            only(r#"runtime_below = "5m""#),
+            Triggers::RuntimeBelow(secs(300))
+        );
+    }
+
+    #[test]
+    fn a_shutdown_table_without_a_trigger_is_invalid() {
+        let shutdown = r#"
+            [shutdown]
+            client_grace = "90s"
+            outlet_off_after = "60s"
+        "#;
+
+        assert_eq!(
+            error(&[UPS, shutdown]),
+            "`[shutdown]` needs `on_battery_for`, `runtime_below`, or both"
+        );
+    }
+
+    #[test]
+    fn a_misspelled_key_is_invalid() {
+        let shutdown = SHUTDOWN.replace("on_battery_for", "on_batery_for");
+
+        let message = error(&[UPS, &shutdown]);
+
+        assert!(
+            message.contains("unknown field `on_batery_for`"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_file_without_a_ups_is_invalid() {
+        assert_eq!(error(&[SHUTDOWN]), "the file needs a `[ups.<key>]` table");
+    }
+
+    #[test]
+    fn a_file_without_a_shutdown_table_is_invalid() {
+        assert_eq!(error(&[UPS]), "the file needs a `[shutdown]` table");
+    }
+
+    #[test]
+    fn a_zero_duration_is_invalid_except_for_client_grace() {
+        for key in ["on_battery_for", "runtime_below", "outlet_off_after"] {
+            let value = SHUTDOWN
+                .lines()
+                .find(|line| line.contains(key))
+                .unwrap()
+                .to_owned();
+            let shutdown = SHUTDOWN.replace(&value, &format!("{key} = \"0s\""));
+
+            assert_eq!(
+                error(&[UPS, &shutdown]),
+                format!("`{key}` must be longer than zero")
+            );
+        }
+        let lost = format!("{SHUTDOWN}lost_on_battery_for = \"0s\"\n");
+        assert_eq!(
+            error(&[UPS, &lost]),
+            "`lost_on_battery_for` must be longer than zero"
+        );
+
+        let no_grace = SHUTDOWN.replace(r#"client_grace = "90s""#, r#"client_grace = "0s""#);
+        assert!(parse(&[UPS, &no_grace]).is_ok());
+    }
+
+    #[test]
+    fn a_file_with_two_upses_is_invalid() {
+        let second = r#"
+            [ups.desk]
+            name = "Desk UPS"
+            driver = "hid"
+        "#;
+
+        assert_eq!(
+            error(&[UPS, second, SHUTDOWN]),
+            "brownout reads one UPS, but the file has 2 `[ups.<key>]` tables"
+        );
+    }
+
+    #[test]
+    fn a_ups_key_with_an_uppercase_letter_or_a_slash_is_invalid() {
+        for key in ["Rack", "\"rack/1\""] {
+            let ups = UPS.replace("rack", key);
+
+            let message = error(&[&ups, SHUTDOWN]);
+
+            assert!(message.contains("isn't a valid UPS key"), "{message}");
+        }
+    }
+
+    #[test]
+    fn the_sim_driver_needs_a_scenario() {
+        let ups = UPS.replace("hid", "sim");
+
+        assert_eq!(
+            error(&[&ups, SHUTDOWN]),
+            "`driver = \"sim\"` needs a `scenario` key"
+        );
+    }
+
+    #[test]
+    fn a_sim_ups_with_a_scenario_parses() {
+        let ups = format!("{}scenario = \"outage.toml\"\n", UPS.replace("hid", "sim"));
+
+        let config = parse(&[&ups, SHUTDOWN]).unwrap();
+
+        assert_eq!(
+            config.ups.driver,
+            DriverConfig::Sim {
+                scenario: PathBuf::from("outage.toml")
+            }
+        );
+    }
+
+    #[test]
+    fn the_hid_driver_rejects_a_scenario() {
+        let ups = format!("{UPS}scenario = \"outage.toml\"\n");
+
+        assert_eq!(
+            error(&[&ups, SHUTDOWN]),
+            "the `scenario` key applies only to `driver = \"sim\"`"
+        );
+    }
+}

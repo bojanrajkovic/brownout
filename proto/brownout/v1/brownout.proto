@@ -1,0 +1,162 @@
+syntax = "proto3";
+
+package brownout.v1;
+
+import "google/protobuf/duration.proto";
+import "google/protobuf/timestamp.proto";
+
+service Ups {
+  // Streams the current reading first, then every change, policy event, and shutdown order.
+  rpc Watch(WatchRequest) returns (stream WatchEvent);
+  // Sends a command to the UPS and returns when the UPS has accepted it.
+  rpc RunCommand(RunCommandRequest) returns (RunCommandResponse);
+}
+
+message WatchRequest {
+  // When this field is true, the server sends shutdown orders on the stream, and waits for the
+  // stream to close before it powers off its own host. A client needs the `shutdown` permission
+  // to set this field.
+  bool receive_shutdown_orders = 1;
+}
+
+message WatchEvent {
+  oneof event {
+    Snapshot snapshot = 1;
+    UpsLost lost = 2;
+    PolicyEvent policy = 3;
+    ShutdownOrder shutdown = 4;
+  }
+}
+
+// A UPS's state at one moment.
+message Snapshot {
+  google.protobuf.Timestamp at = 1;
+  DeviceIdentity identity = 2;
+  UpsState state = 3;
+}
+
+// The UPS stopped responding.
+message UpsLost {
+  google.protobuf.Timestamp since = 1;
+  // The last snapshot before `since`. Unset if the server has never read the UPS.
+  Snapshot last = 2;
+}
+
+message DeviceIdentity {
+  // A USB vendor ID, from 0 to 65535.
+  uint32 vendor_id = 1;
+  // A USB product ID, from 0 to 65535.
+  uint32 product_id = 2;
+  string model = 3;
+  optional string serial = 4;
+}
+
+// One set of readings. A reading is unset when the UPS doesn't report it.
+message UpsState {
+  PowerSource power_source = 1;
+  ChargeState charge_state = 2;
+  // The UPS's own low-battery flag. The shutdown policy ignores it.
+  bool ups_low_battery = 3;
+  repeated Alarm alarms = 4;
+  // A percentage from 0 to 100.
+  optional double battery_charge_percent = 5;
+  // How long the UPS estimates it can power the present load on battery.
+  google.protobuf.Duration runtime = 6;
+  optional double battery_volts = 7;
+  // A percentage of the UPS's rated capacity. An overloaded UPS reports more than 100.
+  optional double load_percent = 8;
+  RealPower real_power = 9;
+  optional double nominal_real_power_watts = 10;
+  optional double input_volts = 11;
+  optional double output_volts = 12;
+  // The input voltage below which the UPS switches to battery.
+  optional double low_transfer_volts = 13;
+  // The input voltage above which the UPS switches to battery.
+  optional double high_transfer_volts = 14;
+  optional SelfTestResult self_test_result = 15;
+  optional bool beeper_enabled = 16;
+}
+
+message RealPower {
+  double watts = 1;
+  RealPowerSource source = 2;
+}
+
+enum PowerSource {
+  POWER_SOURCE_UNSPECIFIED = 0;
+  POWER_SOURCE_MAINS = 1;
+  POWER_SOURCE_BATTERY = 2;
+  POWER_SOURCE_BYPASS = 3;
+}
+
+enum ChargeState {
+  CHARGE_STATE_UNSPECIFIED = 0;
+  CHARGE_STATE_CHARGING = 1;
+  CHARGE_STATE_DISCHARGING = 2;
+  CHARGE_STATE_RESTING = 3;
+}
+
+enum Alarm {
+  ALARM_UNSPECIFIED = 0;
+  ALARM_REPLACE_BATTERY = 1;
+  ALARM_OVERLOAD = 2;
+}
+
+enum SelfTestResult {
+  SELF_TEST_RESULT_UNSPECIFIED = 0;
+  SELF_TEST_RESULT_PASSED = 1;
+  SELF_TEST_RESULT_WARNING = 2;
+  SELF_TEST_RESULT_FAILED = 3;
+  SELF_TEST_RESULT_ABORTED = 4;
+  SELF_TEST_RESULT_IN_PROGRESS = 5;
+  SELF_TEST_RESULT_NOT_RUN = 6;
+}
+
+enum RealPowerSource {
+  REAL_POWER_SOURCE_UNSPECIFIED = 0;
+  // The UPS reported the value.
+  REAL_POWER_SOURCE_MEASURED = 1;
+  // The server computed the value from the load and the nominal real power.
+  REAL_POWER_SOURCE_ESTIMATED = 2;
+}
+
+// The shutdown policy changed state.
+message PolicyEvent {
+  PolicyState state = 1;
+  // Set when `state` is `POLICY_STATE_SHUTTING_DOWN` and a trigger started the shutdown.
+  optional ShutdownTrigger trigger = 2;
+}
+
+enum PolicyState {
+  POLICY_STATE_UNSPECIFIED = 0;
+  POLICY_STATE_ONLINE = 1;
+  POLICY_STATE_ON_BATTERY = 2;
+  POLICY_STATE_SHUTTING_DOWN = 3;
+  POLICY_STATE_POWERING_OFF = 4;
+}
+
+enum ShutdownTrigger {
+  SHUTDOWN_TRIGGER_UNSPECIFIED = 0;
+  SHUTDOWN_TRIGGER_ON_BATTERY_FOR = 1;
+  SHUTDOWN_TRIGGER_RUNTIME_BELOW = 2;
+  SHUTDOWN_TRIGGER_LOST_ON_BATTERY = 3;
+}
+
+// The receiving host must power itself off.
+message ShutdownOrder {}
+
+message RunCommandRequest {
+  oneof command {
+    BatteryTest battery_test = 1;
+    // True turns the beeper on, and false turns it off.
+    bool beeper = 2;
+  }
+}
+
+enum BatteryTest {
+  BATTERY_TEST_UNSPECIFIED = 0;
+  BATTERY_TEST_QUICK = 1;
+  BATTERY_TEST_DEEP = 2;
+}
+
+message RunCommandResponse {}

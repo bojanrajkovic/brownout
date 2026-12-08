@@ -325,13 +325,14 @@ package brownout.v1;
 service Ups {
   // Streams the current reading first, then every change, policy event, and shutdown order.
   rpc Watch(WatchRequest) returns (stream WatchEvent);
+  // Sends a command to the UPS and returns when the UPS has accepted it.
   rpc RunCommand(RunCommandRequest) returns (RunCommandResponse);
 }
 
 message WatchRequest {
-  // The client sets this field. When it's set, the server sends shutdown orders on the stream
-  // and waits for the stream to close before it powers off. Setting it requires the `shutdown`
-  // permission.
+  // When this field is true, the server sends shutdown orders on the stream, and waits for the
+  // stream to close before it powers off its own host. A client needs the `shutdown` permission
+  // to set this field.
   bool receive_shutdown_orders = 1;
 }
 

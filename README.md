@@ -25,6 +25,16 @@ USB.
 [docs/design.md](docs/design.md) describes how brownout works: the UPS model, drivers, shutdown
 policy, gRPC API, MQTT output, telemetry, and packaging.
 
+## Building
+
+The build needs Rust and `protoc`, the Protocol Buffers compiler. [mise](https://mise.jdx.dev)
+installs the versions that `mise.toml` pins:
+
+```sh
+mise install
+cargo build --release
+```
+
 ## License
 
 brownout is licensed under either the [MIT license](LICENSE-MIT) or the

@@ -209,7 +209,8 @@ pub struct UpsState {
 }
 
 /// The USB IDs, model, and serial number that identify one physical UPS.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DeviceIdentity {
     pub vendor_id: u16,
     pub product_id: u16,

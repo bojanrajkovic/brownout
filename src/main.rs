@@ -8,7 +8,7 @@ use brownout::driver::Driver;
 use brownout::driver::hid::{fixture, usb};
 use brownout::grpc::proto::run_command_request::Command as Requested;
 use brownout::grpc::proto::{BatteryTest, RunCommandRequest};
-use brownout::shutdown::{DryRunHost, LocalHost};
+use brownout::shutdown::{self, DryRunHost, KillPowerFlag, LocalHost};
 use brownout::{client, server, telemetry};
 use clap::Parser;
 use tracing::error;
@@ -23,6 +23,14 @@ const POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// Where the server records that a shutdown has started. The flag is under `/run` because a boot
 /// clears `/run`, and `/run` is still mounted when the shutdown hook runs.
 const KILL_POWER_FLAG: &str = "/run/brownout/killpower";
+
+/// How long `kill-power` waits before it sends the outlet command again.
+const KILL_POWER_RETRY: Duration = Duration::from_secs(2);
+
+/// How long `kill-power` keeps trying. The limit is shorter than the 90 seconds that systemd
+/// allows a shutdown hook, because the attempt that is running at the limit can take several
+/// seconds more.
+const KILL_POWER_GIVE_UP_AFTER: Duration = Duration::from_mins(1);
 
 /// The Unix socket where the server accepts connections from the CLI on the same host.
 const LOCAL_SOCKET: &str = "/run/brownout/brownout.sock";
@@ -46,6 +54,7 @@ async fn main() -> ExitCode {
             send(connect, Requested::Beeper(matches!(state, OnOff::On))).await
         }
         Command::Probe { dump } => probe(dump.as_deref()),
+        Command::KillPower { flag } => kill_power(&flag),
     };
 
     match result {
@@ -147,6 +156,21 @@ fn probe(dump: Option<&Path>) -> anyhow::Result<()> {
             identity: driver.identity(),
             state: &state,
         }
+    );
+
+    Ok(())
+}
+
+/// Sends the outlet command to the UPS that the flag file identifies.
+fn kill_power(flag: &Path) -> anyhow::Result<()> {
+    let flag = KillPowerFlag::read(flag)?;
+    let open = || usb::find()?.into_driver();
+
+    shutdown::kill_power(&flag, open, KILL_POWER_RETRY, KILL_POWER_GIVE_UP_AFTER)
+        .context("can't send the outlet command")?;
+    println!(
+        "The UPS will cut power to its outlets in {}.",
+        humantime::format_duration(flag.outlet_off_after)
     );
 
     Ok(())

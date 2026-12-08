@@ -42,6 +42,13 @@ pub enum Command {
 
         state: OnOff,
     },
+    /// Tell the UPS to cut power to its outlets after a delay, and to restore power when mains
+    /// power returns. The packaged shutdown hook runs this command at the end of a shutdown
+    KillPower {
+        /// The flag file that the server wrote when the shutdown started
+        #[arg(long, value_name = "FILE", default_value = crate::KILL_POWER_FLAG)]
+        flag: PathBuf,
+    },
     /// Read the UPS once, without the server, and print its state
     Probe {
         /// Also write the UPS's report descriptor and feature reports to this directory, for use

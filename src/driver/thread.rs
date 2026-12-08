@@ -1,6 +1,5 @@
 //! The thread that polls one driver and publishes its readings.
 
-use std::error::Error;
 use std::io;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime};
@@ -130,7 +129,7 @@ where
                 telemetry::counters().driver_errors.add(1, &[]);
                 let since = *self.lost_since.get_or_insert(now);
                 let ups = self.identity.as_ref().map(tracing::field::display);
-                let error = chain(&error);
+                let error = error.chain();
                 warn!(
                     ups,
                     error,
@@ -184,20 +183,6 @@ where
             .ok_or(DriverError::Disconnected)?
             .command(command)
     }
-}
-
-/// Returns the message of `error`, followed by the message of each error in its `source` chain.
-/// The last message is usually the specific one, such as "Permission denied".
-fn chain(error: &dyn Error) -> String {
-    let mut text = error.to_string();
-    let mut source = error.source();
-    while let Some(cause) = source {
-        text.push_str(": ");
-        text.push_str(&cause.to_string());
-        source = cause.source();
-    }
-
-    text
 }
 
 #[cfg(test)]

@@ -236,9 +236,9 @@ that a simulated outage can't power the host off.
 ### Probe
 
 `brownout probe` reads the UPS once, without the server, and prints the decoded state.
-`brownout probe --dump <dir>` first writes the report descriptor to `<dir>/descriptor.bin` and each
-feature report to `<dir>/feature-<id>.bin`, where `<id>` is the report ID as two hex digits. Those files are the
-fixtures for the HID driver's tests.
+`brownout probe --dump <dir>` first writes the report descriptor to `<dir>/descriptor.bin` and
+each feature report to `<dir>/feature-<id>.bin`, where `<id>` is the report ID as two hex digits.
+Those files are the fixtures for the HID driver's tests.
 
 The UPS is the HID device that has a collection with a usage from the Power Device page.
 brownout reads one UPS, so it reports an error when the host has several. Stop any program that
@@ -342,8 +342,13 @@ sequenceDiagram
   `brownout kill-power --flag /run/brownout/killpower`. That command needs only the flag file and
   the USB device, so it works without D-Bus or the TOML file.
 - **brownout retries failed steps.** It repeats the `PowerOff` call every few seconds until logind
-  accepts it. `kill-power` retries the outlet command until it succeeds or systemd's 90-second
-  hook timeout expires.
+  accepts it. `kill-power` sends the outlet command again 2 seconds after an attempt fails. It
+  gives up after a minute, because systemd ends a shutdown hook after 90 seconds. It retries only
+  when the UPS is disconnected, or when a USB read or write fails. It fails immediately on an
+  error that another attempt can't fix, such as a UPS that doesn't support the shutdown delay.
+- **`kill-power` sends the outlet command only to the UPS that the flag file identifies.** If the
+  host's UPS differs from it, for example in its serial number, `kill-power` fails before it sends
+  the command.
 - **A client that loses the server shuts down on its own.** The client tries to reconnect for
   `server_lost_grace`, 60 seconds by default. If it can't reconnect in that time, and the last
   state it received was on battery or `ShuttingDown`, it powers off. Without this behavior, a dead

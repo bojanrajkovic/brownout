@@ -3,12 +3,15 @@
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
 use tracing::{error, info, warn};
 
-use crate::model::DeviceIdentity;
+use crate::driver::{Driver, DriverError};
+use crate::model::{Command, DeviceIdentity};
 
 /// How long to wait before asking logind again to power off.
 const POWER_OFF_RETRY: Duration = Duration::from_secs(5);
@@ -18,7 +21,8 @@ const SKIP_INHIBITORS: u64 = 1 << 4;
 
 /// The record that a shutdown has started. The shutdown hook reads it to send the outlet command
 /// to the right UPS.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct KillPowerFlag {
     /// The time from the outlet command until the UPS cuts power to its outlets.
     #[serde(with = "humantime_serde")]
@@ -42,6 +46,97 @@ impl KillPowerFlag {
         file.sync_all()?;
         fs::rename(&temporary, path)
     }
+
+    /// Reads the flag that [`KillPowerFlag::write`] wrote to `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReadFlagError`] if the file can't be read, or if it isn't a flag file.
+    pub fn read(path: &Path) -> Result<Self, ReadFlagError> {
+        let text = fs::read_to_string(path).map_err(|source| ReadFlagError::Read {
+            path: path.to_owned(),
+            source,
+        })?;
+
+        toml::from_str(&text).map_err(|source| ReadFlagError::Parse {
+            path: path.to_owned(),
+            source: Box::new(source),
+        })
+    }
+}
+
+/// Why brownout couldn't read the kill-power flag.
+#[derive(Debug, Error)]
+pub enum ReadFlagError {
+    #[error("can't read the kill-power flag {}", path.display())]
+    Read { path: PathBuf, source: io::Error },
+    #[error("the kill-power flag {} is invalid", path.display())]
+    Parse {
+        path: PathBuf,
+        source: Box<toml::de::Error>,
+    },
+}
+
+/// Tells the UPS that `flag` identifies to cut power to its outlets after the flag's delay, and to
+/// restore power when mains power returns.
+///
+/// `open` opens the host's UPS. If the UPS is disconnected, or a USB read or write fails, this
+/// function waits for `retry` and tries again, until `give_up_after` has passed. It sends the
+/// command only to the UPS that `flag` identifies.
+///
+/// # Errors
+///
+/// Returns [`KillPowerError::WrongUps`] if the host's UPS isn't the one in the flag. Returns
+/// [`KillPowerError::Driver`] at once for an error that another attempt can't fix, and after
+/// `give_up_after` for any other error.
+pub fn kill_power<D: Driver>(
+    flag: &KillPowerFlag,
+    mut open: impl FnMut() -> Result<D, DriverError>,
+    retry: Duration,
+    give_up_after: Duration,
+) -> Result<(), KillPowerError> {
+    let command = Command::ShutdownReturn {
+        delay: flag.outlet_off_after,
+    };
+
+    let start = Instant::now();
+    loop {
+        let error = match open() {
+            Ok(mut ups) if ups.identity() == &flag.identity => match ups.command(command) {
+                Ok(()) => return Ok(()),
+                Err(error) => error,
+            },
+            Ok(ups) => {
+                return Err(KillPowerError::WrongUps {
+                    expected: Box::new(flag.identity.clone()),
+                    found: Box::new(ups.identity().clone()),
+                });
+            }
+            Err(error) => error,
+        };
+        if !error.is_transient() || start.elapsed() >= give_up_after {
+            return Err(error.into());
+        }
+
+        let error = error.chain();
+        warn!(
+            error,
+            "the outlet command failed, and brownout will try again"
+        );
+        thread::sleep(retry);
+    }
+}
+
+/// Why brownout couldn't send the outlet command.
+#[derive(Debug, Error)]
+pub enum KillPowerError {
+    #[error("the host's UPS is {found}, but the flag file identifies {expected}")]
+    WrongUps {
+        expected: Box<DeviceIdentity>,
+        found: Box<DeviceIdentity>,
+    },
+    #[error(transparent)]
+    Driver(#[from] DriverError),
 }
 
 /// What the shutdown policy does to the host that brownout runs on.
@@ -149,7 +244,10 @@ impl Host for DryRunHost {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
+    use crate::model::UpsState;
 
     #[test]
     fn the_flag_file_has_the_outlet_delay_and_the_ups_identity() {
@@ -172,5 +270,152 @@ mod tests {
             "outlet_off_after = \"1m\"\n\n[identity]\nvendor_id = 1892\nproduct_id = 1281\nmodel = \"CP1500PFCLCD\"\n"
         );
         assert!(!path.with_extension("tmp").exists());
+    }
+
+    fn flag() -> KillPowerFlag {
+        KillPowerFlag {
+            outlet_off_after: Duration::from_mins(1),
+            identity: identity("CP1500PFCLCD"),
+        }
+    }
+
+    fn identity(model: &str) -> DeviceIdentity {
+        DeviceIdentity {
+            vendor_id: 0x0764,
+            product_id: 0x0501,
+            model: model.to_owned(),
+            serial: None,
+        }
+    }
+
+    #[test]
+    fn read_returns_the_flag_that_write_wrote() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("killpower");
+
+        flag().write(&path).unwrap();
+
+        assert_eq!(KillPowerFlag::read(&path).unwrap(), flag());
+    }
+
+    #[test]
+    fn read_rejects_a_file_that_is_not_a_flag() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("killpower");
+        fs::write(&path, "outlet_off_after = \"soon\"\n").unwrap();
+
+        let error = KillPowerFlag::read(&path).unwrap_err();
+
+        assert!(matches!(error, ReadFlagError::Parse { .. }));
+    }
+
+    /// A UPS that records each command in `sent`.
+    struct FakeUps<'a> {
+        identity: DeviceIdentity,
+        sent: &'a Mutex<Vec<Command>>,
+    }
+
+    impl Driver for FakeUps<'_> {
+        fn identity(&self) -> &DeviceIdentity {
+            &self.identity
+        }
+
+        fn read(&mut self) -> Result<UpsState, DriverError> {
+            unreachable!("`kill_power` never calls `read`")
+        }
+
+        fn command(&mut self, command: Command) -> Result<(), DriverError> {
+            self.sent.lock().unwrap().push(command);
+            Ok(())
+        }
+    }
+
+    const RETRY: Duration = Duration::from_millis(1);
+    const GIVE_UP_AFTER: Duration = Duration::from_millis(50);
+
+    #[test]
+    fn kill_power_sends_the_outlet_command_with_the_delay_from_the_flag() {
+        let sent = Mutex::new(Vec::new());
+        let open = || {
+            Ok(FakeUps {
+                identity: identity("CP1500PFCLCD"),
+                sent: &sent,
+            })
+        };
+
+        kill_power(&flag(), open, RETRY, GIVE_UP_AFTER).unwrap();
+
+        assert_eq!(
+            *sent.lock().unwrap(),
+            [Command::ShutdownReturn {
+                delay: Duration::from_mins(1)
+            }]
+        );
+    }
+
+    #[test]
+    fn kill_power_tries_again_while_the_ups_is_disconnected() {
+        let sent = Mutex::new(Vec::new());
+        let mut attempts = 0;
+        let open = || {
+            attempts += 1;
+            if attempts < 3 {
+                return Err(DriverError::Disconnected);
+            }
+            Ok(FakeUps {
+                identity: identity("CP1500PFCLCD"),
+                sent: &sent,
+            })
+        };
+
+        kill_power(&flag(), open, RETRY, GIVE_UP_AFTER).unwrap();
+
+        assert_eq!(attempts, 3);
+        assert_eq!(sent.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn kill_power_gives_up_and_returns_the_last_error() {
+        let open = || Err::<FakeUps<'_>, _>(DriverError::Disconnected);
+
+        let error = kill_power(&flag(), open, RETRY, GIVE_UP_AFTER).unwrap_err();
+
+        assert!(matches!(
+            error,
+            KillPowerError::Driver(DriverError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn kill_power_stops_at_an_error_that_another_attempt_cannot_fix() {
+        let mut attempts = 0;
+        let open = || {
+            attempts += 1;
+            Err::<FakeUps<'_>, _>(DriverError::SeveralUpses(2))
+        };
+
+        let error = kill_power(&flag(), open, RETRY, GIVE_UP_AFTER).unwrap_err();
+
+        assert!(matches!(
+            error,
+            KillPowerError::Driver(DriverError::SeveralUpses(2))
+        ));
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn kill_power_rejects_a_ups_that_differs_from_the_flag() {
+        let sent = Mutex::new(Vec::new());
+        let open = || {
+            Ok(FakeUps {
+                identity: identity("OR500LCDRM1U"),
+                sent: &sent,
+            })
+        };
+
+        let error = kill_power(&flag(), open, RETRY, GIVE_UP_AFTER).unwrap_err();
+
+        assert!(matches!(error, KillPowerError::WrongUps { .. }));
+        assert!(sent.lock().unwrap().is_empty());
     }
 }

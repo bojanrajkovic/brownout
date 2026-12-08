@@ -1,5 +1,7 @@
 //! Drivers read a UPS and send it commands.
 
+use std::error::Error as _;
+
 use thiserror::Error;
 
 use crate::model::{Command, DeviceIdentity, UpsState};
@@ -37,6 +39,33 @@ pub enum DriverError {
     Unsupported(Command),
     #[error("can't write the command's value into the UPS's report")]
     Write(#[from] hid::layout::WriteError),
+}
+
+impl DriverError {
+    /// Returns the message of this error, followed by the message of each error in its `source`
+    /// chain. The last message is usually the most specific, such as "Permission denied".
+    #[must_use]
+    pub fn chain(&self) -> String {
+        let mut text = self.to_string();
+        let mut source = self.source();
+        while let Some(cause) = source {
+            text.push_str(": ");
+            text.push_str(&cause.to_string());
+            source = cause.source();
+        }
+
+        text
+    }
+
+    /// Returns whether another attempt can succeed. A disconnected UPS can reconnect, but an error
+    /// such as an unsupported command recurs on every attempt.
+    #[must_use]
+    pub fn is_transient(&self) -> bool {
+        matches!(
+            self,
+            Self::Disconnected | Self::Enumerate(_) | Self::Open { .. } | Self::Io(_)
+        )
+    }
 }
 
 /// Reads one UPS and sends it commands.

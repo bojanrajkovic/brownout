@@ -216,8 +216,10 @@ dependencies = [
  "backon",
  "bitflags",
  "clap",
+ "hidreport",
  "humantime",
  "humantime-serde",
+ "hut 0.6.0",
  "hyper-util",
  "insta",
  "opentelemetry",
@@ -611,6 +613,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
+name = "hidreport"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6bba4f2ebef8032ef0125a72c7052481c9d63e50f1d48d35c0933ae11aa58c6d"
+dependencies = [
+ "hut 0.5.0",
+ "thiserror",
+]
+
+[[package]]
 name = "http"
 version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -670,6 +682,18 @@ dependencies = [
  "humantime",
  "serde",
 ]
+
+[[package]]
+name = "hut"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c882ba3379c41a5713a111ea16bddf8d337c439630db6ec5f7ece7d1e7e29c5c"
+
+[[package]]
+name = "hut"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bb57da32c03f060bb0849eac18e18cfa328dafef8f175b9d5afbad6938ecf11d"
 
 [[package]]
 name = "hyper"

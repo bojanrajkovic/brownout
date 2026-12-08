@@ -155,6 +155,42 @@ implement this class.
   System (0x85) usage pages.
 - The driver polls feature reports every 2 seconds.
 
+The driver finds each value in the report descriptor by its usage. For `Voltage`, the driver also
+checks the collection that contains the field, because a UPS uses that one usage for its input,
+its output, and its battery. A UPS reports only some values, and the driver reads only the reports
+that contain at least one value. Some UPSes describe a report and then return an error for it, so
+a poll skips a report that it can't read and sets that report's values to `None`.
+
+| State | Usage |
+|---|---|
+| Power source | `ACPresent`, or `Discharging` when the UPS has no `ACPresent` |
+| Charge state | `Charging`, `Discharging` |
+| UPS low-battery flag | `BelowRemainingCapacityLimit`, `RemainingTimeLimitExpired` |
+| Alarms | `NeedReplacement`, `Overload` |
+| Battery charge, runtime | `RemainingCapacity`, `RunTimeToEmpty` |
+| Battery voltage | `Voltage` in `PowerSummary`, or else in `Battery` or `BatterySystem` |
+| Input and output voltage | `Voltage` in `Input` and in `Output` |
+| Load, real power | `PercentLoad`, `ActivePower`, `ConfigActivePower` |
+| Transfer voltages | `LowVoltageTransfer`, `HighVoltageTransfer` |
+| Self-test result, beeper | `Test`, `AudibleAlarmControl` |
+
+A UPS that boosts a low input voltage reports `ACPresent` and `Discharging` together, so
+`ACPresent` decides the power source. The driver rejects a device that has neither usage. A read
+fails when the driver can't read the report that contains the deciding flag, because the policy
+can't work without the power source.
+
+The driver scales each quantity from its logical range to its physical range, and then applies
+the unit exponent. It reads flags and codes, such as `Test`, as the report stores them, because a
+descriptor often leaves the range of an earlier field in effect for them. HID builds its units
+from centimeters and grams, and one volt or one watt is 10⁷ of those base units. An exponent of 7
+therefore means whole volts or watts. A value outside its type's range, such as a charge of 101%,
+becomes `None`.
+
+For a command, the driver reads the report that contains the command's field, changes that field,
+and sends the report back. The field is `Test` for a battery test, `AudibleAlarmControl` for the
+beeper, and `DelayBeforeShutdown` for the outlet command. The driver rejects a command when the
+UPS doesn't have its field.
+
 ### Quirks
 
 Some UPSes report values that don't follow the spec. A quirk entry matches a device by vendor ID

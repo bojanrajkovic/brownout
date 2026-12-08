@@ -4,6 +4,7 @@ use thiserror::Error;
 
 use crate::model::{Command, DeviceIdentity, UpsState};
 
+pub mod hid;
 pub mod sim;
 pub mod thread;
 
@@ -17,6 +18,16 @@ pub enum DriverError {
         expected: Box<DeviceIdentity>,
         found: Box<DeviceIdentity>,
     },
+    #[error("can't exchange a report with the UPS")]
+    Io(#[from] std::io::Error),
+    #[error("can't use the UPS's report descriptor")]
+    Descriptor(#[from] hid::layout::LayoutError),
+    #[error(transparent)]
+    NoPowerStatus(#[from] hid::layout::NoPowerStatus),
+    #[error("the UPS doesn't support {0:?}")]
+    Unsupported(Command),
+    #[error("can't write the command's value into the UPS's report")]
+    Write(#[from] hid::layout::WriteError),
 }
 
 /// Reads one UPS and sends it commands.

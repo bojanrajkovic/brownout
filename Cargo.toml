@@ -13,8 +13,10 @@ anyhow = "1.0.105"
 backon = { version = "1.7.0", default-features = false }
 bitflags = "2.13.2"
 clap = { version = "4.6.10", features = ["derive"] }
+hidreport = "0.6.0"
 humantime = "2.4.0"
 humantime-serde = "1.1.1"
+hut = "0.6.0"
 hyper-util = { version = "0.1.21", features = ["tokio"] }
 opentelemetry = "0.33.1"
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["grpc-tonic", "metrics", "tls-ring", "tls-roots"] }

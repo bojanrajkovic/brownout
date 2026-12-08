@@ -15,6 +15,7 @@ use std::{fs, io};
 use serde::Deserialize;
 use thiserror::Error;
 
+use crate::grpc::client::ServerUrl;
 use crate::grpc::permissions::PermissionMap;
 use crate::policy::{ShutdownPolicy, Triggers};
 
@@ -30,18 +31,17 @@ pub enum ConfigError {
     },
 }
 
-/// The config of a host in server mode.
+/// A host's config. The tables in the file select the mode.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(try_from = "RawServerConfig")]
-pub struct ServerConfig {
-    pub ups_key: UpsKey,
-    pub ups: Ups,
-    pub shutdown: Shutdown,
-    /// The network listener for clients. Without it, the server listens only on the local socket.
-    pub grpc: Option<Grpc>,
+#[serde(try_from = "RawConfig")]
+pub enum Config {
+    /// The file has a `[ups.<key>]` table.
+    Server(ServerConfig),
+    /// The file has a `[client]` table.
+    Client(ClientConfig),
 }
 
-impl ServerConfig {
+impl Config {
     /// Reads and validates the config file at `path`.
     ///
     /// # Errors
@@ -53,11 +53,22 @@ impl ServerConfig {
             source,
         })?;
 
-        text.parse().map_err(|source| ConfigError::Parse {
+        toml::from_str(&text).map_err(|source| ConfigError::Parse {
             path: path.to_owned(),
             source: Box::new(source),
         })
     }
+}
+
+/// The config of a host in server mode.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "RawConfig")]
+pub struct ServerConfig {
+    pub ups_key: UpsKey,
+    pub ups: Ups,
+    pub shutdown: Shutdown,
+    /// The network listener for clients. Without it, the server listens only on the local socket.
+    pub grpc: Option<Grpc>,
 }
 
 impl FromStr for ServerConfig {
@@ -71,8 +82,18 @@ impl FromStr for ServerConfig {
 /// Why brownout rejects a config file whose TOML syntax is valid.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum Invalid {
-    #[error("the file needs a `[ups.<key>]` table")]
-    NoUps,
+    #[error(
+        "the file needs a `[ups.<key>]` table for server mode or a `[client]` table for client mode"
+    )]
+    NoMode,
+    #[error(
+        "the file has a `[ups.<key>]` table and a `[client]` table, but a host runs in only one mode"
+    )]
+    BothModes,
+    #[error("the `[{0}]` table applies only to server mode")]
+    ServerTable(&'static str),
+    #[error("expected a server's config, but the file has a `[client]` table")]
+    NotServer,
     #[error("the file needs a `[shutdown]` table")]
     NoShutdown,
     #[error("brownout reads one UPS, but the file has {0} `[ups.<key>]` tables")]
@@ -93,29 +114,108 @@ pub enum Invalid {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawServerConfig {
+struct RawConfig {
     #[serde(default)]
     ups: BTreeMap<UpsKey, Ups>,
     shutdown: Option<Shutdown>,
     grpc: Option<Grpc>,
+    client: Option<ClientConfig>,
 }
 
-impl TryFrom<RawServerConfig> for ServerConfig {
+impl TryFrom<RawConfig> for Config {
     type Error = Invalid;
 
-    fn try_from(raw: RawServerConfig) -> Result<Self, Invalid> {
-        let count = raw.ups.len();
-        let mut upses = raw.ups.into_iter();
-        match (upses.next(), count) {
-            (Some((ups_key, ups)), 1) => Ok(Self {
-                ups_key,
-                ups,
-                shutdown: raw.shutdown.ok_or(Invalid::NoShutdown)?,
-                grpc: raw.grpc,
-            }),
-            (None, _) => Err(Invalid::NoUps),
-            (Some(_), count) => Err(Invalid::ManyUpses(count)),
+    fn try_from(raw: RawConfig) -> Result<Self, Invalid> {
+        let Some(client) = raw.client else {
+            return server(raw).map(Self::Server);
+        };
+
+        if !raw.ups.is_empty() {
+            Err(Invalid::BothModes)
+        } else if raw.shutdown.is_some() {
+            Err(Invalid::ServerTable("shutdown"))
+        } else if raw.grpc.is_some() {
+            Err(Invalid::ServerTable("grpc"))
+        } else {
+            Ok(Self::Client(client))
         }
+    }
+}
+
+impl TryFrom<RawConfig> for ServerConfig {
+    type Error = Invalid;
+
+    fn try_from(raw: RawConfig) -> Result<Self, Invalid> {
+        match Config::try_from(raw)? {
+            Config::Server(config) => Ok(config),
+            Config::Client(_) => Err(Invalid::NotServer),
+        }
+    }
+}
+
+/// Builds a server's config from a file that has no `[client]` table.
+fn server(raw: RawConfig) -> Result<ServerConfig, Invalid> {
+    let count = raw.ups.len();
+    let mut upses = raw.ups.into_iter();
+    match (upses.next(), count) {
+        (Some((ups_key, ups)), 1) => Ok(ServerConfig {
+            ups_key,
+            ups,
+            shutdown: raw.shutdown.ok_or(Invalid::NoShutdown)?,
+            grpc: raw.grpc,
+        }),
+        (None, _) => Err(Invalid::NoMode),
+        (Some(_), count) => Err(Invalid::ManyUpses(count)),
+    }
+}
+
+/// The `[client]` table, which is the whole config of a host in client mode.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "RawClient")]
+pub struct ClientConfig {
+    pub server: ServerUrl,
+    /// The client's certificate, as a PEM file.
+    pub cert: PathBuf,
+    /// The private key of `cert`, as a PEM file.
+    pub key: PathBuf,
+    /// The CA that signed the server's certificate, as a PEM file.
+    pub ca: PathBuf,
+    /// How long the client tries to reconnect before it powers off on its own.
+    pub server_lost_grace: Duration,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawClient {
+    server: ServerUrl,
+    cert: PathBuf,
+    key: PathBuf,
+    ca: PathBuf,
+    #[serde(default = "default_server_lost_grace", with = "humantime_serde")]
+    server_lost_grace: Duration,
+}
+
+fn default_server_lost_grace() -> Duration {
+    Duration::from_secs(60)
+}
+
+impl TryFrom<RawClient> for ClientConfig {
+    type Error = Invalid;
+
+    fn try_from(raw: RawClient) -> Result<Self, Invalid> {
+        // With a grace period of zero, the client would power off each time the server restarts
+        // during an outage.
+        if raw.server_lost_grace.is_zero() {
+            return Err(Invalid::Zero("server_lost_grace"));
+        }
+
+        Ok(Self {
+            server: raw.server,
+            cert: raw.cert,
+            key: raw.key,
+            ca: raw.ca,
+            server_lost_grace: raw.server_lost_grace,
+        })
     }
 }
 
@@ -415,7 +515,11 @@ mod tests {
 
     #[test]
     fn a_file_without_a_ups_is_invalid() {
-        assert_eq!(error(&[SHUTDOWN]), "the file needs a `[ups.<key>]` table");
+        assert_eq!(
+            error(&[SHUTDOWN]),
+            "the file needs a `[ups.<key>]` table for server mode or a `[client]` table for client \
+             mode"
+        );
     }
 
     #[test]
@@ -504,6 +608,72 @@ mod tests {
         assert_eq!(
             error(&[&ups, SHUTDOWN]),
             "the `scenario` key applies only to `driver = \"sim\"`"
+        );
+    }
+
+    const CLIENT: &str = r#"
+        [client]
+        server = "https://ups.example.internal:7000"
+        cert = "/etc/brownout/tls/client.crt"
+        key = "/etc/brownout/tls/client.key"
+        ca = "/etc/brownout/tls/ca.crt"
+    "#;
+
+    /// Parses a file in either mode, and returns the error's message if the file is invalid.
+    fn parse_any(parts: &[&str]) -> Result<Config, String> {
+        toml::from_str(&parts.concat()).map_err(|error: toml::de::Error| error.message().to_owned())
+    }
+
+    #[test]
+    fn a_client_table_selects_client_mode() {
+        let Config::Client(client) = parse_any(&[CLIENT]).unwrap() else {
+            panic!("the file didn't select client mode");
+        };
+
+        assert_eq!(client.server.as_str(), "https://ups.example.internal:7000");
+        assert_eq!(client.cert, Path::new("/etc/brownout/tls/client.crt"));
+        assert_eq!(client.server_lost_grace, secs(60));
+    }
+
+    #[test]
+    fn a_ups_table_selects_server_mode() {
+        let config = parse_any(&[UPS, SHUTDOWN]).unwrap();
+
+        assert!(matches!(config, Config::Server(_)));
+    }
+
+    #[test]
+    fn a_file_with_both_modes_is_invalid() {
+        assert_eq!(
+            parse_any(&[UPS, SHUTDOWN, CLIENT]).unwrap_err(),
+            "the file has a `[ups.<key>]` table and a `[client]` table, but a host runs in only one mode"
+        );
+    }
+
+    #[test]
+    fn a_client_file_with_a_server_table_is_invalid() {
+        assert_eq!(
+            parse_any(&[SHUTDOWN, CLIENT]).unwrap_err(),
+            "the `[shutdown]` table applies only to server mode"
+        );
+    }
+
+    #[test]
+    fn a_server_url_that_is_not_https_is_invalid() {
+        let file = CLIENT.replace("https://", "http://");
+
+        assert_eq!(
+            parse_any(&[&file]).unwrap_err(),
+            "`http://ups.example.internal:7000` isn't a valid server URL: a URL has the form \
+             `https://host:port`"
+        );
+    }
+
+    #[test]
+    fn a_zero_server_lost_grace_is_invalid() {
+        assert_eq!(
+            parse_any(&[CLIENT, r#"server_lost_grace = "0s""#]).unwrap_err(),
+            "`server_lost_grace` must be longer than zero"
         );
     }
 }

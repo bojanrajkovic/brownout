@@ -306,7 +306,9 @@ sequenceDiagram
   `server_lost_grace`, 60 seconds by default. If it can't reconnect in that time, and the last
   state it received was on battery or `ShuttingDown`, it powers off. Without this behavior, a dead
   server or network switch would leave the client running until the battery is empty. The grace
-  period keeps a restart of the server process from shutting the client down.
+  period keeps a restart of the server process from shutting the client down. The grace period
+  ends when the server reports its state again, not when it accepts the connection, so a server
+  that restarts in a loop doesn't extend it.
 
 ### Dry-run
 
@@ -317,6 +319,8 @@ the policy against a real power cut without shutting anything down.
 A dry run skips both listeners. It skips the local socket because a real server on the host may
 be using it, and the network listener because a shutdown order from a dry run would power the
 clients off.
+
+A dry run in client mode connects to the server and logs the power-off instead of performing it.
 
 ## gRPC API
 
@@ -412,9 +416,24 @@ without the socket.
 
 ### Client mode and CLI
 
-A client's `[client]` table sets the server URL and the client's certificate, key, and CA. The
-client calls `Watch` with `receive_shutdown_orders` set, reconnects with backoff when the stream
-drops, and powers off when it receives a `ShutdownOrder`.
+A client's `[client]` table sets the server URL and the client's certificate, key, and CA:
+
+```toml
+[client]
+server = "https://ups.example.internal:7000"
+cert = "/etc/brownout/tls/client.crt"
+key  = "/etc/brownout/tls/client.key"
+ca   = "/etc/brownout/tls/ca.crt"
+server_lost_grace = "60s" # optional
+```
+
+The URL has the form `https://host:port`, and the server's certificate must have the URL's host
+as a DNS name. `[client]` is the only table in a client's config file. The client exits if a TLS
+file is unreadable or invalid.
+
+The client calls `Watch` with `receive_shutdown_orders` set and powers off when it receives a
+`ShutdownOrder`. When the stream drops, the client reconnects. It waits one second before the
+first attempt and doubles the wait after each failure, up to ten seconds.
 
 If the server rejects the call because the client's certificate lacks the `shutdown` permission,
 the client exits with an error message that includes the permission's name. systemd then shows the
@@ -528,6 +547,7 @@ runs as `unconfined_service_t`, so it doesn't need its own SELinux policy.
 | `src/driver/` | The `Driver` trait, `HidDriver`, `SimDriver`, and quirks |
 | `src/policy.rs` | The shutdown state machine |
 | `src/server.rs` | Server mode: passes readings to the policy and carries out its actions |
+| `src/client.rs` | Client mode: watches the server and powers the host off |
 | `src/shutdown.rs` | Writes the kill-power flag and powers the host off, or logs each action in dry-run mode |
 | `src/grpc/` | Server, client, permission checks, and model conversions |
 | `src/mqtt/` | Discovery messages and the publisher |

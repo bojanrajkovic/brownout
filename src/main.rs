@@ -2,10 +2,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use anyhow::Context;
-use brownout::config::{DriverConfig, ServerConfig};
-use brownout::server::{self, Options};
+use anyhow::{Context, bail};
+use brownout::config::{ClientConfig, Config, DriverConfig, ServerConfig};
 use brownout::shutdown::{DryRunHost, LocalHost};
+use brownout::{client, server};
 use clap::Parser;
 use tracing::error;
 
@@ -45,7 +45,13 @@ async fn main() -> ExitCode {
 }
 
 async fn run(args: RunArgs) -> anyhow::Result<()> {
-    let mut config = ServerConfig::load(&args.config)?;
+    match Config::load(&args.config)? {
+        Config::Server(config) => run_server(args, config).await,
+        Config::Client(config) => run_client(&args, config).await,
+    }
+}
+
+async fn run_server(args: RunArgs, mut config: ServerConfig) -> anyhow::Result<()> {
     if let Some(scenario) = args.scenario {
         config.ups.driver = DriverConfig::Sim { scenario };
     }
@@ -54,7 +60,7 @@ async fn run(args: RunArgs) -> anyhow::Result<()> {
         // power the clients off.
         config.grpc = None;
     }
-    let options = Options {
+    let options = server::Options {
         poll_interval: POLL_INTERVAL,
         stop_after_power_off: args.dry_run,
         // A dry run skips the socket, because a real server on this host may be using it.
@@ -64,10 +70,29 @@ async fn run(args: RunArgs) -> anyhow::Result<()> {
     if args.dry_run {
         server::run(config, options, DryRunHost).await
     } else {
-        let host = LocalHost {
-            kill_power_flag: PathBuf::from(KILL_POWER_FLAG),
-        };
-        server::run(config, options, host).await
+        server::run(config, options, local_host()).await
     }
     .context("server mode stopped")
+}
+
+async fn run_client(args: &RunArgs, config: ClientConfig) -> anyhow::Result<()> {
+    if args.scenario.is_some() {
+        bail!("`--scenario` applies only to server mode, but the config file selects client mode");
+    }
+    let options = client::Options {
+        stop_after_power_off: args.dry_run,
+    };
+
+    if args.dry_run {
+        client::run(config, options, DryRunHost).await
+    } else {
+        client::run(config, options, local_host()).await
+    }
+    .context("client mode stopped")
+}
+
+fn local_host() -> LocalHost {
+    LocalHost {
+        kill_power_flag: PathBuf::from(KILL_POWER_FLAG),
+    }
 }

@@ -7,6 +7,10 @@ description = "UPS monitoring and shutdown daemon; a replacement for Network UPS
 repository = "https://github.com/bojanrajkovic/brownout"
 publish = false
 
+[dependencies]
+bitflags = "2.13.2"
+thiserror = "2.0.21"
+
 [lints.rust]
 unsafe_code = "forbid"
 

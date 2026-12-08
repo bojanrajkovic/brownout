@@ -21,12 +21,6 @@
       "groupName": "zbus"
     },
     {
-      "description": "Keep version ranges for dev-dependencies. The preset pins them to exact versions, but Cargo.lock already locks the versions that CI builds. Some of the crates are also normal dependencies with a version range",
-      "matchManagers": ["cargo"],
-      "matchDepTypes": ["dev-dependencies"],
-      "rangeStrategy": "bump"
-    },
-    {
       "description": "Hold Rust toolchain updates for review. A new clippy release adds pedantic lints, and Renovate doesn't update rust-version in Cargo.toml",
       "matchManagers": ["mise"],
       "matchDepNames": ["rust"],

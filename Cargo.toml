@@ -16,9 +16,14 @@ thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["sync", "rt-multi-thread", "macros", "time"] }
 toml = "1.2.3"
 tracing = "0.1.44"
+zbus = { version = "6.6.0", default-features = false, features = ["tokio"] }
+zbus_systemd = { version = "0.26201.0", features = ["login1"] }
 
 [lints.rust]
 unsafe_code = "forbid"
 
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }
+
+[dev-dependencies]
+tempfile = "3.27.0"

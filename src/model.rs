@@ -6,7 +6,7 @@ use std::fmt;
 use std::time::{Duration, SystemTime};
 
 use bitflags::bitflags;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// The error that a unit type returns when a value is outside the unit's range.
@@ -209,7 +209,7 @@ pub struct UpsState {
 }
 
 /// The USB IDs, model, and serial number that identify one physical UPS.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DeviceIdentity {
     pub vendor_id: u16,
     pub product_id: u16,
@@ -252,6 +252,18 @@ pub enum Reading {
         since: SystemTime,
         last: Option<Snapshot>,
     },
+}
+
+impl Reading {
+    /// Returns the latest snapshot that the driver read, or `None` if the driver has never read
+    /// the UPS.
+    #[must_use]
+    pub fn snapshot(&self) -> Option<&Snapshot> {
+        match self {
+            Self::Live(snapshot) => Some(snapshot),
+            Self::Lost { last, .. } => last.as_ref(),
+        }
+    }
 }
 
 /// Which battery self-test to run.

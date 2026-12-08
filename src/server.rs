@@ -107,7 +107,8 @@ pub async fn run(
                     } else {
                         // The policy starts a shutdown only after a reading with a snapshot.
                         error!(
-                            "can't write the kill-power flag, because no reading has identified the UPS"
+                            "can't write the kill-power flag, because no reading has identified the \
+                             UPS"
                         );
                     }
                 }

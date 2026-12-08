@@ -115,7 +115,10 @@ async fn logind_power_off() -> zbus::Result<()> {
         Err(error) => {
             // logind before systemd 257 rejects the flag. On those versions, the polkit rule lets
             // `PowerOff` ignore block inhibitors.
-            warn!(%error, "logind rejected the skip-inhibitors flag, so brownout calls PowerOff without it");
+            warn!(
+                %error,
+                "logind rejected the skip-inhibitors flag, so brownout calls PowerOff without it"
+            );
             // `false` means logind doesn't ask a person to authenticate.
             logind.power_off(false).await
         }

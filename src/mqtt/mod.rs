@@ -28,7 +28,8 @@ pub struct BrokerUrl {
 /// The error for a string that isn't a valid [`BrokerUrl`].
 #[derive(Debug, Error, PartialEq, Eq)]
 #[error(
-    "`{0}` isn't a valid broker URL: a URL has the form `mqtt://host:port` or `mqtts://host:port`"
+    "`{0}` isn't a valid broker URL: a URL has the form `mqtt://host` or `mqtts://host`, with an \
+     optional `:port`"
 )]
 pub struct InvalidBrokerUrl(String);
 

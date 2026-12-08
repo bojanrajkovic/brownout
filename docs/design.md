@@ -383,9 +383,10 @@ sequenceDiagram
   `org.freedesktop.login1.Manager.PowerOffWithFlags` through `zbus` and `zbus_systemd`, with the
   flag that skips block inhibitors. logind emits `PrepareForShutdown` and still waits for delay
   inhibitors, such as the one that kubelet takes for graceful node shutdown. logind added the flag
-  in systemd 257, so on older versions brownout falls back to `PowerOff`. A polkit rule lets the
-  `brownout` user power off even while other users are logged in or a program holds a block
-  inhibitor.
+  in systemd 257. An older logind rejects the call with `InvalidArgs` or `UnknownMethod`, and
+  brownout then falls back to `PowerOff`. After any other error, brownout retries the call
+  with the flag. A polkit rule lets the `brownout` user power off even while other users are
+  logged in or a program holds a block inhibitor.
 - **The flag file records that a shutdown has started.** On entering `ShuttingDown`, the server
   writes the device identity and outlet delay to `/run/brownout/killpower`. If brownout restarts
   and finds the file, it resumes `ShuttingDown`. Booting clears `/run`, so the file is gone when the

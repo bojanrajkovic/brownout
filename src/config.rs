@@ -105,6 +105,8 @@ pub enum Invalid {
         "`{0}` isn't a valid UPS key: a key is one or more lowercase letters, digits, `-`, or `_`"
     )]
     UpsKey(String),
+    #[error("a UPS's `name` must not be blank")]
+    EmptyUpsName,
     #[error("`driver = \"sim\"` needs a `scenario` key")]
     SimWithoutScenario,
     #[error("the `scenario` key applies only to `driver = \"sim\"`")]
@@ -302,6 +304,9 @@ impl TryFrom<RawUps> for Ups {
     type Error = Invalid;
 
     fn try_from(raw: RawUps) -> Result<Self, Invalid> {
+        if raw.name.trim().is_empty() {
+            return Err(Invalid::EmptyUpsName);
+        }
         let driver = match (raw.driver, raw.scenario) {
             (DriverName::Hid, None) => DriverConfig::Hid,
             (DriverName::Sim, Some(scenario)) => DriverConfig::Sim { scenario },
@@ -660,6 +665,18 @@ mod tests {
 
         let no_grace = SHUTDOWN.replace(r#"client_grace = "90s""#, r#"client_grace = "0s""#);
         assert!(parse(&[UPS, &no_grace]).is_ok());
+    }
+
+    #[test]
+    fn a_ups_with_a_blank_name_is_invalid() {
+        for name in ["", " "] {
+            let blank = UPS.replace("Rack UPS", name);
+
+            assert_eq!(
+                error(&[&blank, SHUTDOWN]),
+                "a UPS's `name` must not be blank"
+            );
+        }
     }
 
     #[test]

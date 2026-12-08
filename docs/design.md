@@ -42,7 +42,8 @@ driver = "hid"    # or "sim", which also needs a `scenario` path
 ```
 
 The key, `rack` here, identifies the UPS in MQTT topics and Home Assistant unique IDs. It may
-contain lowercase letters, digits, `-`, and `_`. Changing `name` changes only what people see.
+contain lowercase letters, digits, `-`, and `_`. Changing `name` changes only what people see. A
+blank `name` is invalid.
 
 brownout reads each secret from a separate file. A key that ends in `_file`, such as
 `password_file`, sets the path to that file.
@@ -181,10 +182,11 @@ can't work without the power source.
 
 The driver scales each quantity from its logical range to its physical range, and then applies
 the unit exponent. It reads flags and codes, such as `Test`, as the report stores them, because a
-descriptor often leaves the range of an earlier field in effect for them. HID builds its units
-from centimeters and grams, and one volt or one watt is 10⁷ of those base units. An exponent of 7
-therefore means whole volts or watts. A value outside its type's range, such as a charge of 101%,
-becomes `None`.
+descriptor often leaves the range of an earlier field in effect for them. A value outside its
+type's range, such as a charge of 101%, becomes `None`.
+
+HID expresses volts and watts in centimeters, grams, seconds, and amperes. Those units are 10⁷
+times smaller than the SI volt and watt, so a unit exponent of 7 means whole volts or watts.
 
 Some UPSes set the constant flag on the fields that the host can only read, such as the status
 flags and the voltages. The driver reads every feature field that has a usage, whether or not the

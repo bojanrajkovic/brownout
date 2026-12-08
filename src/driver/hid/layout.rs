@@ -196,9 +196,10 @@ impl Item {
     /// Returns the factor that converts the field's physical value to volts, watts, seconds, or
     /// percent.
     ///
-    /// The descriptor's unit exponent applies to the HID base units, which are centimeters and
-    /// grams. One volt or one watt is 10⁷ of those base units, so an exponent of 7 means whole
-    /// volts.
+    /// A HID descriptor expresses a volt or a watt in centimeters, grams, seconds, and amperes.
+    /// The HID unit of voltage is cm²·g·s⁻³·A⁻¹, and the HID unit of power is cm²·g·s⁻³. The
+    /// SI volt is m²·kg·s⁻³·A⁻¹ and the SI watt is m²·kg·s⁻³, so each is 10⁷ times larger than
+    /// its HID unit. A unit exponent of 7 means whole volts or watts.
     fn unit_factor(&self) -> f64 {
         let exponent = self
             .field

@@ -4,12 +4,14 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use brownout::config::{ClientConfig, Config, DriverConfig, ServerConfig};
+use brownout::grpc::proto::run_command_request::Command as Requested;
+use brownout::grpc::proto::{BatteryTest, RunCommandRequest};
 use brownout::shutdown::{DryRunHost, LocalHost};
 use brownout::{client, server};
 use clap::Parser;
 use tracing::error;
 
-use crate::cli::{Cli, Command, RunArgs};
+use crate::cli::{BatteryTestArg, Cli, Command, ConnectArgs, OnOff, RunArgs, connect, status};
 
 mod cli;
 
@@ -32,6 +34,17 @@ async fn main() -> ExitCode {
 
     let result = match cli.command {
         Command::Run(args) => run(args).await,
+        Command::Status { connect, follow } => show_status(connect, follow).await,
+        Command::TestBattery { connect, test } => {
+            let test = match test {
+                BatteryTestArg::Quick => BatteryTest::Quick,
+                BatteryTestArg::Deep => BatteryTest::Deep,
+            };
+            send(connect, Requested::BatteryTest(test.into())).await
+        }
+        Command::Beeper { connect, state } => {
+            send(connect, Requested::Beeper(matches!(state, OnOff::On))).await
+        }
     };
 
     match result {
@@ -94,5 +107,27 @@ async fn run_client(args: &RunArgs, config: ClientConfig) -> anyhow::Result<()> 
 fn local_host() -> LocalHost {
     LocalHost {
         kill_power_flag: PathBuf::from(KILL_POWER_FLAG),
+    }
+}
+
+async fn show_status(args: ConnectArgs, follow: bool) -> anyhow::Result<()> {
+    let client = connect::connect(args, PathBuf::from(LOCAL_SOCKET)).await?;
+
+    status::run(client, follow, &mut std::io::stdout()).await
+}
+
+/// Sends `command` to the UPS through the server.
+async fn send(args: ConnectArgs, command: Requested) -> anyhow::Result<()> {
+    let mut client = connect::connect(args, PathBuf::from(LOCAL_SOCKET)).await?;
+    let request = RunCommandRequest {
+        command: Some(command),
+    };
+
+    match client.run_command(request).await {
+        Ok(_) => {
+            println!("The UPS accepted the command.");
+            Ok(())
+        }
+        Err(status) => bail!("the command failed: {}", status::failure(&status)),
     }
 }

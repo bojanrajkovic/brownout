@@ -447,9 +447,35 @@ brownout test-battery quick|deep
 brownout beeper on|off
 ```
 
+`status` prints the policy's state and the values that the UPS reports:
+
+```text
+Policy:          online
+Model:           0764:0501 CP1500PFCLCD (serial ABC123)
+Power source:    mains
+Battery:         100%, charging
+Runtime:         42m
+Load:            35% (315 W, estimated)
+Nominal power:   900 W
+Input voltage:   120.0 V
+Output voltage:  120.0 V
+Self-test:       passed
+Beeper:          on
+Alarms:          none
+```
+
+With `--follow`, `status` keeps running and prints a line with a timestamp each time the policy's
+state or the UPS's state changes. Each line omits the voltages, because they change with almost
+every poll.
+
 On the server's host, the CLI connects to the local socket. On any other host, it connects over
 mTLS with the settings in the `[client]` table. The `--server`, `--cert`, `--key`, and `--ca`
-flags override those settings, so the CLI also works on a host without a brownout config.
+flags override those settings, so the CLI also works on a host without a brownout config. With
+`--server`, the CLI connects to that URL over mTLS, even on the server's host.
+
+The local socket ignores certificates, so a command sent over it runs with the socket's
+permissions. On the server's host, the CLI rejects `--cert`, `--key`, and `--ca` unless `--server`
+is also passed.
 
 ## MQTT and Home Assistant
 
@@ -552,7 +578,7 @@ runs as `unconfined_service_t`, so it doesn't need its own SELinux policy.
 | `src/grpc/` | Server, client, permission checks, and model conversions |
 | `src/mqtt/` | Discovery messages and the publisher |
 | `src/telemetry.rs` | journald logging and OTLP metrics |
-| `src/cli.rs` | CLI commands |
+| `src/cli/` | CLI arguments and commands |
 | `proto/brownout/v1/` | The gRPC schema |
 | `packaging/` | Files the .deb and RPM install |
 

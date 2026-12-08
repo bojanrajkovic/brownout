@@ -216,6 +216,7 @@ dependencies = [
  "backon",
  "bitflags",
  "clap",
+ "humantime",
  "humantime-serde",
  "hyper-util",
  "prost",

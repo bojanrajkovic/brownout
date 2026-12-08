@@ -40,6 +40,7 @@ impl Server {
     ///
     /// - `client.test` has `read` and `shutdown`
     /// - `reader.test` has `read`
+    /// - `admin.test` has `read` and `command`
     pub fn start(scenario: &str, on_battery_for: &str) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let ca = Ca::new();
@@ -70,6 +71,7 @@ impl Server {
             [grpc.clients]
             "client.test" = ["read", "shutdown"]
             "reader.test" = ["read"]
+            "admin.test" = ["read", "command"]
             "#,
             manifest = env!("CARGO_MANIFEST_DIR"),
             cert = cert.display(),

@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.100"
 description = "UPS monitoring and shutdown daemon; a replacement for Network UPS Tools"
 repository = "https://github.com/bojanrajkovic/brownout"
+license = "MIT OR Apache-2.0"
 publish = false
 
 [dependencies]

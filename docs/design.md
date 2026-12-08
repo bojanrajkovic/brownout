@@ -597,8 +597,9 @@ topic_prefix = "brownout"            # default
 discovery_prefix = "homeassistant"   # default
 ```
 
-brownout connects over TLS to an `mqtts://` URL and in plaintext to an `mqtt://` URL. `ca`, `cert`, and
-`key` are invalid with an `mqtt://` URL.
+brownout connects over TLS to an `mqtts://` URL and in plaintext to an `mqtt://` URL. `ca`, `cert`,
+and `key` are invalid with an `mqtt://` URL. The port is optional: the default is 8883 for
+`mqtts://` and 1883 for `mqtt://`.
 
 | Topic | Contents |
 |---|---|

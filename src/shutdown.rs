@@ -206,10 +206,9 @@ async fn logind_power_off() -> zbus::Result<()> {
     let logind = zbus_systemd::login1::ManagerProxy::new(&connection).await?;
 
     match logind.power_off_with_flags(SKIP_INHIBITORS).await {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            // logind before systemd 257 rejects the flag. On those versions, the polkit rule lets
-            // `PowerOff` ignore block inhibitors.
+        Err(error) if rejects_skip_inhibitors(&error) => {
+            // On a logind before systemd 257, the polkit rule lets `PowerOff` ignore block
+            // inhibitors.
             warn!(
                 %error,
                 "logind rejected the skip-inhibitors flag, so brownout calls PowerOff without it"
@@ -217,7 +216,23 @@ async fn logind_power_off() -> zbus::Result<()> {
             // `false` means logind doesn't ask a person to authenticate.
             logind.power_off(false).await
         }
+        result => result,
     }
+}
+
+/// Returns whether `error` is one that a logind before systemd 257 returns when it rejects the
+/// skip-inhibitors flag. An old logind returns `InvalidArgs` for a flag that it doesn't know, or
+/// `UnknownMethod` if it doesn't have `PowerOffWithFlags`.
+fn rejects_skip_inhibitors(error: &zbus::Error) -> bool {
+    // zbus reports an error reply with a standard D-Bus name as `Error::FDO`.
+    let zbus::Error::FDO(error) = error else {
+        return false;
+    };
+
+    matches!(
+        **error,
+        zbus::fdo::Error::InvalidArgs(_) | zbus::fdo::Error::UnknownMethod(_)
+    )
 }
 
 /// The host for a dry run. It logs each action instead of performing it.
@@ -417,5 +432,23 @@ mod tests {
 
         assert!(matches!(error, KillPowerError::WrongUps { .. }));
         assert!(sent.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_invalid_args_and_unknown_method_mean_logind_rejected_the_flag() {
+        let reply = |error: zbus::fdo::Error| zbus::Error::from(error);
+
+        assert!(rejects_skip_inhibitors(&reply(
+            zbus::fdo::Error::InvalidArgs("Invalid flags parameter".to_owned())
+        )));
+        assert!(rejects_skip_inhibitors(&reply(
+            zbus::fdo::Error::UnknownMethod("PowerOffWithFlags".to_owned())
+        )));
+        // logind returns this error when polkit denies the power-off, and `PowerOff` fails the
+        // same way.
+        assert!(!rejects_skip_inhibitors(&reply(
+            zbus::fdo::Error::AccessDenied("Permission denied".to_owned())
+        )));
+        assert!(!rejects_skip_inhibitors(&zbus::Error::InvalidReply));
     }
 }

@@ -206,6 +206,16 @@ and sends the report back. The field is `Test` for a battery test, `AudibleAlarm
 beeper, and `DelayBeforeShutdown` for the outlet command. The driver rejects a command when the
 UPS doesn't have its field.
 
+The shutdown delay only sets when the UPS cuts the outlets. A UPS restores them on its own when
+mains power returns after the cut. If mains power returns before the cut, some UPSes leave the
+outlets off. So for a UPS with a writable `DelayBeforeStartup` field, the driver writes a startup
+delay before the shutdown delay. The startup delay is one minute longer than the shutdown delay
+after the UPS rounds it up to a whole step. A UPS with mains power then restores the outlets at
+least a minute after it cuts them. A host's power supply drains within a minute without power, so
+the host detects that power was lost and restored. If the UPS rejects the startup delay, the
+driver logs a warning and still sends the shutdown delay. `kill-power` retries after a USB error
+on either write.
+
 The UPS counts the outlet delay in steps, and the descriptor gives the length of one step. The
 driver converts the delay to steps and rounds up. If it rounded to the nearest step, a UPS with a
 one-minute step would read a 20-second delay as zero and cut the power at once.

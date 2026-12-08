@@ -218,6 +218,25 @@ pub fn delay_descriptor(bits: u8, logical_maximum: i32, physical_maximum: i32) -
     ups.0
 }
 
+/// Returns the report descriptor of a UPS with the `ACPresent` flag in report 1, and with
+/// `DelayBeforeShutdown` and then `DelayBeforeStartup` in report 2. Each delay has 16 bits. One
+/// step of the shutdown delay is 60 seconds, and one step of the startup delay is one second.
+pub fn shared_delay_descriptor() -> Vec<u8> {
+    let mut ups = Builder::default();
+    ups.collection(1, 0x04);
+    ups.value(1, BATTERY_PAGE, 0xD0, 8, (0, 1), NO_UNIT);
+    // The physical minimum and maximum.
+    ups.item(0x34, &0i32.to_le_bytes());
+    ups.item(0x44, &(32_767i32 * 60).to_le_bytes());
+    ups.value(2, POWER_PAGE, 0x57, 16, (0, 32_767), SECONDS);
+    // A physical range of zero to zero makes the physical range equal the logical range.
+    ups.item(0x44, &0i32.to_le_bytes());
+    ups.value(2, POWER_PAGE, 0x56, 16, (0, 32_767), SECONDS);
+    ups.end_collection();
+
+    ups.0
+}
+
 /// Returns the report descriptor of a keyboard, which has no UPS values.
 pub fn keyboard_descriptor() -> Vec<u8> {
     vec![

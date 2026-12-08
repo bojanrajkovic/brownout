@@ -1,8 +1,9 @@
 //! A driver for UPSes that implement the USB HID Power Device Class.
 
 use std::io;
+use std::time::Duration;
 
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use self::layout::{Key, Layout, Reports};
 use self::quirk::Quirk;
@@ -15,6 +16,13 @@ pub mod quirk;
 #[cfg(test)]
 mod testing;
 pub mod usb;
+
+/// The shortest time that a UPS with mains power keeps the outlets off before it restores them.
+///
+/// The outlets must stay off for long enough that each host's power supply drains. A host then
+/// detects that power was lost and restored, and it starts if its firmware is set to power on
+/// after a power loss.
+const OUTLETS_OFF_FOR: Duration = Duration::from_mins(1);
 
 /// Exchanges feature reports with one HID device.
 pub trait Transport: Send {
@@ -124,8 +132,63 @@ impl<T: Transport> Driver for HidDriver<T> {
         // The report may have other fields, so the driver reads the current report and changes
         // only this field.
         let mut report = self.transport.feature_report(id, length)?;
-        self.layout.write(key, value, &mut report)?;
+        let written = self.layout.write(key, value, &mut report)?;
+
+        if key == Key::DelayBeforeShutdown {
+            // The driver sets the startup delay first, because the shutdown delay starts the
+            // countdown as soon as the UPS receives it.
+            self.set_startup_delay(written + OUTLETS_OFF_FOR.as_secs_f64(), &mut report)?;
+        }
+
         self.transport.send_feature_report(&report)?;
+
+        Ok(())
+    }
+}
+
+impl<T: Transport> HidDriver<T> {
+    /// Sets the delay after which the UPS restores its outlets, if the UPS has a writable field
+    /// for it. `shutdown` is the report that the caller sends next to start the shutdown delay.
+    ///
+    /// Some UPSes leave the outlets off when mains power returns before the UPS cuts them. With
+    /// a startup delay set, the UPS restores them in that case too.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error if it's transient, so that the caller can retry. For any other error the method logs a warning
+    /// and returns `Ok`, because the caller must still cut the outlets to protect the battery.
+    fn set_startup_delay(&mut self, delay: f64, shutdown: &mut [u8]) -> Result<(), DriverError> {
+        match self.write_startup_delay(delay, shutdown) {
+            Err(error) if !error.is_transient() => {
+                let error = error.chain();
+                warn!(
+                    ups = %self.identity,
+                    %error,
+                    "can't set the UPS's startup delay, so the outlets may stay off after mains \
+                     power returns"
+                );
+                Ok(())
+            }
+            result => result,
+        }
+    }
+
+    fn write_startup_delay(&mut self, delay: f64, shutdown: &mut [u8]) -> Result<(), DriverError> {
+        let Some((id, length)) = self.layout.writable_report(Key::DelayBeforeStartup) else {
+            return Ok(());
+        };
+
+        if shutdown.first() == Some(&id) {
+            // Both delays are in one report, so the driver writes the startup delay into the
+            // caller's report.
+            self.layout
+                .write(Key::DelayBeforeStartup, delay, shutdown)?;
+        } else {
+            let mut report = self.transport.feature_report(id, length)?;
+            self.layout
+                .write(Key::DelayBeforeStartup, delay, &mut report)?;
+            self.transport.send_feature_report(&report)?;
+        }
 
         Ok(())
     }
@@ -273,8 +336,9 @@ mod tests {
             })
             .unwrap();
 
-        // The descriptor's physical range makes one step of the field 60 seconds.
-        assert_eq!(driver.transport.sent, [[0x15, 2, 0]]);
+        // The descriptor's physical range makes one step of each field 60 seconds. The startup
+        // delay in report 0x16 is a minute longer than the shutdown delay in report 0x15.
+        assert_eq!(driver.transport.sent, [[0x16, 3, 0], [0x15, 2, 0]]);
     }
 
     #[test]
@@ -307,7 +371,61 @@ mod tests {
 
         // Rounding to the nearest step would send zero, and a delay of zero cuts the power at
         // once.
-        assert_eq!(driver.transport.sent, [[0x15, 1, 0]]);
+        assert_eq!(driver.transport.sent, [[0x16, 2, 0], [0x15, 1, 0]]);
+    }
+
+    #[test]
+    fn a_shutdown_command_sends_the_shutdown_delay_when_the_ups_rejects_the_startup_delay() {
+        let mut driver = recorded("cyberpower-cp1500pfclcd", &[]);
+
+        // Each field's maximum is 32,767 minutes, so the startup delay of 32,768 minutes is out
+        // of range.
+        driver
+            .command(Command::ShutdownReturn {
+                delay: Duration::from_mins(32_767),
+            })
+            .unwrap();
+
+        assert_eq!(driver.transport.sent, [[0x15, 0xFF, 0x7F]]);
+    }
+
+    #[test]
+    fn a_shutdown_command_returns_a_transient_error_from_the_startup_delay_write() {
+        let mut driver = recorded("cyberpower-cp1500pfclcd", &[]);
+        // The fake transport returns an I/O error for a report that it doesn't have.
+        driver.transport.reports.remove(&0x16);
+
+        let result = driver.command(Command::ShutdownReturn {
+            delay: Duration::from_mins(1),
+        });
+
+        assert!(matches!(result, Err(DriverError::Io(_))));
+        assert!(driver.transport.sent.is_empty());
+    }
+
+    #[test]
+    fn a_shutdown_command_sends_one_report_when_both_delays_are_in_one_report() {
+        let reports = [vec![1, 1], vec![2, 0, 0, 0, 0]]
+            .into_iter()
+            .map(|report| (report[0], report))
+            .collect();
+        let mut driver = HidDriver::new(
+            identity(),
+            &testing::shared_delay_descriptor(),
+            FakeTransport::new(reports),
+            &[],
+        )
+        .unwrap();
+
+        driver
+            .command(Command::ShutdownReturn {
+                delay: Duration::from_secs(30),
+            })
+            .unwrap();
+
+        // The shutdown field rounds 30 seconds up to one step of 60 seconds. The driver adds the
+        // minute to those 60 seconds, not to the requested 30 seconds.
+        assert_eq!(driver.transport.sent, [[2, 1, 0, 120, 0]]);
     }
 
     #[test]

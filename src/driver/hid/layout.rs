@@ -51,10 +51,11 @@ pub enum Key {
     Test,
     AudibleAlarmControl,
     DelayBeforeShutdown,
+    DelayBeforeStartup,
 }
 
 impl Key {
-    const ALL: [Self; 20] = [
+    const ALL: [Self; 21] = [
         Self::AcPresent,
         Self::Charging,
         Self::Discharging,
@@ -75,6 +76,7 @@ impl Key {
         Self::Test,
         Self::AudibleAlarmControl,
         Self::DelayBeforeShutdown,
+        Self::DelayBeforeStartup,
     ];
 
     /// Returns the usage of this value's field, and the collections that brownout prefers for the
@@ -121,12 +123,16 @@ impl Key {
                 Power::DelayBeforeShutdown.usage_value(),
                 &[Power::PowerSummary, Power::Output],
             ),
+            Self::DelayBeforeStartup => (
+                Power::DelayBeforeStartup.usage_value(),
+                &[Power::PowerSummary, Power::Output],
+            ),
         }
     }
 
     /// Returns whether a poll reads this value. A poll skips the values that brownout only writes.
     fn is_polled(self) -> bool {
-        self != Self::DelayBeforeShutdown
+        !matches!(self, Self::DelayBeforeShutdown | Self::DelayBeforeStartup)
     }
 
     /// Returns whether the value is a quantity with a unit. The other values are flags and
@@ -277,8 +283,8 @@ impl Item {
     }
 
     /// Writes `value`, in the same units that [`Item::read`] returns, into the field's bits of
-    /// `report`.
-    fn write(&self, value: f64, report: &mut [u8]) -> Result<(), WriteError> {
+    /// `report`. Returns the value that the field stores after the write.
+    fn write(&self, value: f64, report: &mut [u8]) -> Result<f64, WriteError> {
         if !self.fits(report) {
             return Err(WriteError::ShortReport);
         }
@@ -327,7 +333,8 @@ impl Item {
             }
         }
 
-        Ok(())
+        // `read` returns a value here, because the report has every bit of the field.
+        self.read(report).ok_or(WriteError::ShortReport)
     }
 
     /// Returns whether `report` has every bit of the field. `hidreport` panics on a report that
@@ -430,7 +437,8 @@ impl Layout {
     }
 
     /// Writes `value` into `report`, which must be the report that [`Layout::writable_report`]
-    /// returns for `key`.
+    /// returns for `key`. Returns the value that the field stores after the write, which differs
+    /// from `value` when the field rounds `value`.
     ///
     /// # Errors
     ///
@@ -439,7 +447,7 @@ impl Layout {
     /// # Panics
     ///
     /// Panics if the UPS doesn't have `key`.
-    pub fn write(&self, key: Key, value: f64, report: &mut [u8]) -> Result<(), WriteError> {
+    pub fn write(&self, key: Key, value: f64, report: &mut [u8]) -> Result<f64, WriteError> {
         self.items[&key].write(value, report)
     }
 

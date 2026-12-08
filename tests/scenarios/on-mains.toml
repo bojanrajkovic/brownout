@@ -1,0 +1,7 @@
+# Mains power stays on.
+
+[[step]]
+at = "0s"
+power_source = "mains"
+battery_charge = 100
+runtime = "30m"

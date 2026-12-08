@@ -123,7 +123,7 @@ enum RealPowerSource {
 // The shutdown policy changed state.
 message PolicyEvent {
   PolicyState state = 1;
-  // Set when `state` is `POLICY_STATE_SHUTTING_DOWN` and a trigger started the shutdown.
+  // The trigger that started the shutdown. Set once a trigger has started one.
   optional ShutdownTrigger trigger = 2;
 }
 

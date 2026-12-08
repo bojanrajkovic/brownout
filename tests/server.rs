@@ -10,6 +10,7 @@ use brownout::shutdown::{Host, KillPowerFlag};
 const OPTIONS: Options = Options {
     poll_interval: Duration::from_millis(5),
     stop_after_power_off: true,
+    socket: None,
 };
 
 /// One action that the server took on the host.

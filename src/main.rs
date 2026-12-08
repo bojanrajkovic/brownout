@@ -20,6 +20,9 @@ const POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// clears `/run`, and `/run` is still mounted when the shutdown hook runs.
 const KILL_POWER_FLAG: &str = "/run/brownout/killpower";
 
+/// The Unix socket where the server accepts connections from the CLI on the same host.
+const LOCAL_SOCKET: &str = "/run/brownout/brownout.sock";
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -49,6 +52,8 @@ async fn run(args: RunArgs) -> anyhow::Result<()> {
     let options = Options {
         poll_interval: POLL_INTERVAL,
         stop_after_power_off: args.dry_run,
+        // A dry run skips the socket, because a real server on this host may be using it.
+        socket: (!args.dry_run).then(|| PathBuf::from(LOCAL_SOCKET)),
     };
 
     if args.dry_run {

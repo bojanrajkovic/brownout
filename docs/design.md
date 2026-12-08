@@ -399,6 +399,10 @@ mode is `0660`, so only root and members of the `brownout` group can connect. A 
 the `read` and `command` permissions. It doesn't have `shutdown`, so the server rejects a `Watch`
 call on the socket that sets `receive_shutdown_orders`.
 
+If another server is listening on the socket, brownout exits, because two servers must not run
+on one host. If brownout can't create the socket for any other reason, it logs the error and runs
+without the socket.
+
 ### Client mode and CLI
 
 A client's `[client]` table sets the server URL and the client's certificate, key, and CA. The

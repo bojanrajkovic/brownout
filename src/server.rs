@@ -1,30 +1,37 @@
 //! Server mode reads the UPS, runs the shutdown policy, and carries out the policy's actions.
 
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use std::{fs, io};
 
 use thiserror::Error;
+use tokio::sync::{mpsc, watch};
 use tracing::{error, info, warn};
 
 use crate::config::{DriverConfig, ServerConfig};
 use crate::driver::sim::{Scenario, SimDriver};
 use crate::driver::thread::{self, Handle};
+use crate::grpc::listen;
+use crate::grpc::service::{Channels, ClientEvent, UpsService};
 use crate::model::UpsState;
-use crate::policy::{Action, Event, Machine, MissingReading, ShutdownPolicy, State};
+use crate::policy::{Action, Event, Machine, MissingReading, ShutdownPolicy, State, Trigger};
 use crate::shutdown::{Host, KillPowerFlag};
 
 /// The longest time between two checks of the policy's timers.
 const MAX_TICK: Duration = Duration::from_secs(1);
 
 /// Settings for [`run`] that don't come from the config file.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Options {
     /// How often the driver reads the UPS.
     pub poll_interval: Duration,
     /// Whether [`run`] returns after the policy powers the host off. A dry run sets this, because
     /// the host stays up and `run` would otherwise loop forever.
     pub stop_after_power_off: bool,
+    /// Where the server creates the local socket for the CLI. If this is `None`, the server runs
+    /// without a socket.
+    pub socket: Option<PathBuf>,
 }
 
 /// Why server mode stopped.
@@ -39,6 +46,8 @@ pub enum ServerError {
     },
     #[error("this version of brownout can't read a USB HID UPS")]
     NoHidDriver,
+    #[error("another brownout server is using the local socket {}", path.display())]
+    SocketInUse { path: PathBuf },
     #[error("can't start the driver thread")]
     StartThread(#[source] io::Error),
     #[error(transparent)]
@@ -62,7 +71,7 @@ pub async fn run(
     let policy = config.shutdown.policy;
     let Handle {
         mut readings,
-        commands: _commands,
+        commands,
     } = start_driver(&config.ups.driver, options.poll_interval)?;
 
     let mut machine = if host.shutdown_in_progress() {
@@ -73,6 +82,20 @@ pub async fn run(
     };
     let mut tick = tokio::time::interval(options.poll_interval.min(MAX_TICK));
     let mut identity = None;
+
+    let (policy_state, policy_states) = watch::channel((machine.state(), None));
+    let (client_events, mut clients) = mpsc::unbounded_channel();
+    // Maps each connected client to the sender that orders it to shut down.
+    let mut orders = BTreeMap::new();
+    let service = UpsService::new(Channels {
+        readings: readings.clone(),
+        policy: policy_states,
+        commands,
+        clients: client_events,
+    });
+    if let Some(path) = &options.socket {
+        start_local_socket(path, service)?;
+    }
 
     loop {
         let event = tokio::select! {
@@ -90,6 +113,20 @@ pub async fn run(
                 }
                 Event::Reading(Box::new(reading))
             }
+            // The service holds a sender for as long as the server runs, so `recv` never returns
+            // `None`.
+            Some(client) = clients.recv() => match client {
+                ClientEvent::Joined { id, order } => {
+                    info!(client = ?id, "a client asked for shutdown orders");
+                    orders.insert(id, order);
+                    Event::ClientJoined(id)
+                }
+                ClientEvent::Left(id) => {
+                    info!(client = ?id, "a client disconnected");
+                    orders.remove(&id);
+                    Event::ClientLeft(id)
+                }
+            },
             _ = tick.tick() => Event::Tick,
         };
 
@@ -97,6 +134,9 @@ pub async fn run(
             match action {
                 Action::StateChanged { state, trigger } => {
                     info!(?state, ?trigger, "the policy changed state");
+                    let started_by = policy_state.borrow().1;
+                    policy_state
+                        .send_replace((state, shutdown_trigger(state, trigger, started_by)));
                 }
                 Action::WriteKillPowerFlag => {
                     if let Some(identity) = &identity {
@@ -107,16 +147,16 @@ pub async fn run(
                     } else {
                         // The policy starts a shutdown only after a reading with a snapshot.
                         error!(
-                            "can't write the kill-power flag, because no reading has identified the \
-                             UPS"
+                            "no reading has identified the UPS, so the kill-power flag is missing"
                         );
                     }
                 }
                 Action::OrderShutdown(client) => {
-                    error!(
-                        ?client,
-                        "this version of brownout can't order a client to shut down"
-                    );
+                    info!(?client, "ordering a client to shut down");
+                    if let Some(order) = orders.remove(&client) {
+                        // The client may have disconnected since it joined.
+                        let _ = order.send(());
+                    }
                 }
                 Action::PowerOffSelf => {
                     host.power_off();
@@ -125,6 +165,51 @@ pub async fn run(
                     }
                 }
             }
+        }
+    }
+}
+
+/// Returns the trigger to publish with `state`: the one that started the shutdown, for as long
+/// as the shutdown lasts.
+///
+/// `PoweringOff` follows `ShuttingDown` at once when no client is connected, and a `Watch` caller
+/// sees only the latest state. Keeping the trigger lets that caller still learn why the host shut
+/// down.
+fn shutdown_trigger(
+    state: State,
+    trigger: Option<Trigger>,
+    started_by: Option<Trigger>,
+) -> Option<Trigger> {
+    match state {
+        State::ShuttingDown | State::PoweringOff => trigger.or(started_by),
+        State::Online | State::OnBattery => None,
+    }
+}
+
+/// Starts the gRPC server on the local socket at `path`.
+///
+/// A socket that can't be created is only logged, because the server protects the host without
+/// it. A socket that another server is using is an error, because two servers must not run.
+fn start_local_socket(path: &Path, service: UpsService) -> Result<(), ServerError> {
+    match listen::bind_local(path) {
+        Ok(listener) => {
+            tokio::spawn(async move {
+                if let Err(error) = listen::serve_local(listener, service).await {
+                    error!(%error, "the gRPC server on the local socket stopped");
+                }
+            });
+            Ok(())
+        }
+        Err(error) if error.kind() == io::ErrorKind::AddrInUse => Err(ServerError::SocketInUse {
+            path: path.to_owned(),
+        }),
+        Err(error) => {
+            error!(
+                path = %path.display(),
+                %error,
+                "can't create the local socket, so the CLI can't reach this server"
+            );
+            Ok(())
         }
     }
 }
@@ -164,5 +249,32 @@ fn start_driver(driver: &DriverConfig, poll_interval: Duration) -> Result<Handle
 
             thread::spawn(open, poll_interval).map_err(ServerError::StartThread)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_shutdown_trigger_stays_published_while_the_host_powers_off() {
+        let started_by = Some(Trigger::RuntimeBelow);
+
+        assert_eq!(
+            shutdown_trigger(State::ShuttingDown, started_by, None),
+            started_by
+        );
+        assert_eq!(
+            shutdown_trigger(State::PoweringOff, None, started_by),
+            started_by
+        );
+    }
+
+    #[test]
+    fn a_state_before_the_shutdown_has_no_trigger() {
+        assert_eq!(
+            shutdown_trigger(State::Online, None, Some(Trigger::RuntimeBelow)),
+            None
+        );
     }
 }

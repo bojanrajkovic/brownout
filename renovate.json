@@ -1,0 +1,30 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["github>bojanrajkovic/renovate-config"],
+  "packageRules": [
+    {
+      "description": "Group the OpenTelemetry crates. They're 0.x crates that depend on each other at one exact minor version, so cargo can't resolve an update to only one of them",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["opentelemetry", "opentelemetry-*", "opentelemetry_*"],
+      "groupName": "OpenTelemetry"
+    },
+    {
+      "description": "Group tonic with prost. tonic-prost and tonic-prost-build generate code for one prost minor version, so Renovate updates the crates together",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["tonic", "tonic-*", "prost", "prost-*"],
+      "groupName": "tonic and prost"
+    },
+    {
+      "description": "Group zbus with zbus_systemd, which generates its proxies for one zbus major version",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["zbus", "zbus_systemd"],
+      "groupName": "zbus"
+    },
+    {
+      "description": "Hold Rust toolchain updates for review. A new clippy release adds pedantic lints, and Renovate doesn't update rust-version in Cargo.toml",
+      "matchManagers": ["mise"],
+      "matchDepNames": ["rust"],
+      "automerge": false
+    }
+  ]
+}

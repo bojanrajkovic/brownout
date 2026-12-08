@@ -49,6 +49,11 @@ async fn run(args: RunArgs) -> anyhow::Result<()> {
     if let Some(scenario) = args.scenario {
         config.ups.driver = DriverConfig::Sim { scenario };
     }
+    if args.dry_run {
+        // A dry run skips the network listener, because a shutdown order from a dry run would
+        // power the clients off.
+        config.grpc = None;
+    }
     let options = Options {
         poll_interval: POLL_INTERVAL,
         stop_after_power_off: args.dry_run,

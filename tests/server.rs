@@ -1,48 +1,19 @@
 //! Runs server mode end to end against the simulator.
 
-use std::sync::{Arc, Mutex};
+#[path = "common/host.rs"]
+mod host;
+
 use std::time::Duration;
 
 use brownout::config::ServerConfig;
 use brownout::server::{self, Options, ServerError};
-use brownout::shutdown::{Host, KillPowerFlag};
+use host::{RecordingHost, Step};
 
 const OPTIONS: Options = Options {
     poll_interval: Duration::from_millis(5),
     stop_after_power_off: true,
     socket: None,
 };
-
-/// One action that the server took on the host.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Step {
-    WroteFlag(KillPowerFlag),
-    PoweredOff,
-}
-
-/// A host that records each step, so that a test can read the steps after `run` returns.
-#[derive(Clone, Default)]
-struct RecordingHost {
-    steps: Arc<Mutex<Vec<Step>>>,
-    shutdown_in_progress: bool,
-}
-
-impl Host for RecordingHost {
-    fn shutdown_in_progress(&self) -> bool {
-        self.shutdown_in_progress
-    }
-
-    fn write_kill_power_flag(&mut self, flag: &KillPowerFlag) {
-        self.steps
-            .lock()
-            .unwrap()
-            .push(Step::WroteFlag(flag.clone()));
-    }
-
-    fn power_off(&mut self) {
-        self.steps.lock().unwrap().push(Step::PoweredOff);
-    }
-}
 
 fn config(scenario: &str, triggers: &str) -> ServerConfig {
     format!(

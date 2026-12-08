@@ -314,6 +314,10 @@ With `--dry-run`, brownout logs every action, including the D-Bus call or comman
 instead of performing it. It exits after the power-off action. Run it with the real driver to test
 the policy against a real power cut without shutting anything down.
 
+A dry run skips both listeners. It skips the local socket because a real server on the host may
+be using it, and the network listener because a shutdown order from a dry run would power the
+clients off.
+
 ## gRPC API
 
 The server and its clients communicate over gRPC, which the server provides with `tonic`. The
@@ -361,7 +365,8 @@ message WatchEvent {
 ### mTLS and permissions
 
 The server requires a client certificate signed by the CA in its config. It reads the DNS
-names from each caller's certificate and looks them up in a permission map:
+names from the certificate's subject alternative name extension and looks them up in a permission
+map:
 
 ```toml
 [grpc]
@@ -381,11 +386,13 @@ ca   = "/etc/brownout/tls/ca.crt"
 | `command` | `RunCommand` |
 | `shutdown` | Setting `receive_shutdown_orders` on `Watch`. That call also needs `read` |
 
-The server returns `PERMISSION_DENIED` for a call that the caller's permissions don't allow.
+The server returns `PERMISSION_DENIED` for a call that the caller's permissions don't allow. A
+certificate whose names aren't in the map has no permissions, so the server denies all its calls.
 
 The `[grpc]` table is optional. Without it, the server listens only on the local socket.
 
-brownout reads certificates at startup, so restart it after you replace a certificate.
+brownout reads certificates at startup, so restart it after you replace a certificate. It exits
+if a TLS file is unreadable or invalid, or if it can't listen on the `listen` address.
 
 A key in `[grpc.clients]` is a whole DNS name, and a wildcard is invalid. A certificate with
 several DNS names has the permissions of all of them. The server ignores case when it compares

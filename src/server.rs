@@ -48,6 +48,8 @@ pub enum ServerError {
     NoHidDriver,
     #[error("another brownout server is using the local socket {}", path.display())]
     SocketInUse { path: PathBuf },
+    #[error("can't start the network listener")]
+    Listen(#[from] listen::ListenError),
     #[error("can't start the driver thread")]
     StartThread(#[source] io::Error),
     #[error(transparent)]
@@ -93,6 +95,16 @@ pub async fn run(
         commands,
         clients: client_events,
     });
+    if let Some(grpc) = &config.grpc {
+        let listener = listen::bind_network(grpc)?;
+        let service = service.for_network(grpc.clients.clone());
+        info!(address = %grpc.listen, "serving clients over mTLS");
+        tokio::spawn(async move {
+            if let Err(error) = listen::serve_network(listener, service).await {
+                error!(%error, "the network listener stopped");
+            }
+        });
+    }
     if let Some(path) = &options.socket {
         start_local_socket(path, service)?;
     }

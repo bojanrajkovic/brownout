@@ -8,9 +8,11 @@ use std::sync::mpsc as std_mpsc;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
+use tracing::debug;
+use x509_parser::extensions::GeneralName;
 
 use super::convert::policy_event;
-use super::permissions::Permissions;
+use super::permissions::{PermissionMap, Permissions};
 use super::proto::watch_event::Event;
 use super::proto::{
     RunCommandRequest, RunCommandResponse, ShutdownOrder, WatchEvent, WatchRequest, ups_server,
@@ -44,26 +46,89 @@ pub struct Channels {
     pub clients: mpsc::UnboundedSender<ClientEvent>,
 }
 
+/// The way the service determines a caller's permissions.
+#[derive(Debug, Clone)]
+enum Access {
+    /// Callers connect through the local socket, and all have [`Permissions::LOCAL`].
+    Local,
+    /// Callers connect over mTLS, and the map lists the permissions for each DNS name in a
+    /// certificate.
+    Network(Arc<PermissionMap>),
+}
+
 /// The implementation of the `brownout.v1.Ups` service.
 #[derive(Debug, Clone)]
 pub struct UpsService {
     channels: Channels,
+    access: Access,
     next_client: Arc<AtomicU64>,
 }
 
 impl UpsService {
+    /// Builds the service for callers on the local socket.
     #[must_use]
     pub fn new(channels: Channels) -> Self {
         Self {
             channels,
+            access: Access::Local,
             next_client: Arc::default(),
         }
     }
 
-    /// Returns the caller's permissions.
-    fn granted<T>(_request: &Request<T>) -> Permissions {
-        Permissions::LOCAL
+    /// Returns a copy of the service for callers that connect over mTLS. The copy shares the
+    /// original's client ID counter, so an ID identifies one client across both listeners.
+    #[must_use]
+    pub fn for_network(&self, clients: PermissionMap) -> Self {
+        Self {
+            access: Access::Network(Arc::new(clients)),
+            ..self.clone()
+        }
     }
+
+    /// Returns the caller's permissions.
+    fn granted<T>(&self, request: &Request<T>) -> Permissions {
+        match &self.access {
+            Access::Local => Permissions::LOCAL,
+            Access::Network(clients) => {
+                // The first certificate is the caller's own. The rest are its CA chain.
+                let certificates = request.peer_certs();
+                let names = certificates
+                    .as_deref()
+                    .and_then(|certificates| certificates.first())
+                    .map_or_else(Vec::new, |certificate| dns_names(certificate));
+                let granted = clients.granted_to(names.iter().map(String::as_str));
+                if granted.is_empty() {
+                    debug!(
+                        ?names,
+                        "the names in the caller's certificate aren't in `[grpc.clients]`"
+                    );
+                }
+
+                granted
+            }
+        }
+    }
+}
+
+/// Returns the DNS names in a certificate's subject alternative name extension. Returns an empty
+/// list if it can't parse the certificate, and the server then denies every call from that caller.
+fn dns_names(certificate: &[u8]) -> Vec<String> {
+    let Ok((_, certificate)) = x509_parser::parse_x509_certificate(certificate) else {
+        return Vec::new();
+    };
+    let Ok(Some(names)) = certificate.subject_alternative_name() else {
+        return Vec::new();
+    };
+
+    names
+        .value
+        .general_names
+        .iter()
+        .filter_map(|name| match name {
+            GeneralName::DNSName(name) => Some((*name).to_owned()),
+            _ => None,
+        })
+        .collect()
 }
 
 fn check(granted: Permissions, required: Permissions) -> Result<(), Status> {
@@ -86,7 +151,7 @@ impl ups_server::Ups for UpsService {
         } else {
             Permissions::READ
         };
-        check(Self::granted(&request), required)?;
+        check(self.granted(&request), required)?;
 
         let client = receive_shutdown_orders
             .then(|| ClientId(self.next_client.fetch_add(1, Ordering::Relaxed)));
@@ -100,7 +165,7 @@ impl ups_server::Ups for UpsService {
         &self,
         request: Request<RunCommandRequest>,
     ) -> Result<Response<RunCommandResponse>, Status> {
-        check(Self::granted(&request), Permissions::COMMAND)?;
+        check(self.granted(&request), Permissions::COMMAND)?;
         let command = Command::try_from(request.into_inner())
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
 

@@ -264,8 +264,8 @@ sequenceDiagram
   writes the device identity and outlet delay to `/run/brownout/killpower`. If brownout restarts
   and finds the file, it resumes `ShuttingDown`. Booting clears `/run`, so the file is gone when the
   hosts come back up.
-- **Late clients still get the order.** The server sends `ShutdownOrder` to every client with
-  the `shutdown` permission that connects while the server is in `ShuttingDown`.
+- **Late clients still receive the order.** The server sends `ShutdownOrder` to every client that
+  asks for shutdown orders and connects while the server is in `ShuttingDown`.
 - **brownout sends the outlet command last.** The packaged systemd shutdown hook runs after every
   service has stopped and most filesystems are unmounted. systemd keeps `/run` and the root
   filesystem available to hooks. If the flag file exists, the hook runs
@@ -277,8 +277,8 @@ sequenceDiagram
 - **A client that loses the server shuts down on its own.** The client tries to reconnect for
   `server_lost_grace`, 60 seconds by default. If it can't reconnect in that time, and the last
   state it received was on battery or `ShuttingDown`, it powers off. Without this behavior, a dead
-  server or network switch would leave the client running until the battery is empty. The grace period keeps a restart of the
-  server process from shutting the client down.
+  server or network switch would leave the client running until the battery is empty. The grace
+  period keeps a restart of the server process from shutting the client down.
 
 ### Dry-run
 
@@ -288,8 +288,8 @@ without shutting anything down.
 
 ## gRPC API
 
-The server and its clients communicate over gRPC, which the server provides with `tonic`. The schema lives in
-`proto/brownout/v1/brownout.proto`:
+The server and its clients communicate over gRPC, which the server provides with `tonic`. The
+schema is in `proto/brownout/v1/brownout.proto`:
 
 ```proto
 package brownout.v1;
@@ -298,6 +298,13 @@ service Ups {
   // Streams the current reading first, then every change, policy event, and shutdown order.
   rpc Watch(WatchRequest) returns (stream WatchEvent);
   rpc RunCommand(RunCommandRequest) returns (RunCommandResponse);
+}
+
+message WatchRequest {
+  // The client sets this field. When it's set, the server sends shutdown orders on the stream
+  // and waits for the stream to close before it powers off. Setting it requires the `shutdown`
+  // permission.
+  bool receive_shutdown_orders = 1;
 }
 
 message WatchEvent {
@@ -310,8 +317,10 @@ message WatchEvent {
 }
 ```
 
-- The messages have the same fields as the UPS model. Optional readings use proto3 `optional`, and times use
-  `google.protobuf.Duration` and `Timestamp`.
+- The messages have the same fields as the UPS model. Optional readings use proto3 `optional`,
+  and times use `google.protobuf.Duration` and `Timestamp`.
+- The client sets `receive_shutdown_orders`, and the CLI leaves it unset. So a CLI session never
+  delays a shutdown, even when its certificate has the `shutdown` permission.
 - `RunCommand` runs battery tests and turns the beeper on or off. Only the shutdown hook sends the
   outlet command.
 - The version is part of the package name, so a breaking change goes in a new `brownout.v2`
@@ -341,24 +350,30 @@ ca   = "/etc/brownout/tls/ca.crt"
 |---|---|
 | `read` | `Watch` |
 | `command` | `RunCommand` |
-| `shutdown` | Receiving shutdown orders. The server waits for these clients to disconnect. |
+| `shutdown` | `Watch` with `receive_shutdown_orders` set |
+
+The server returns `PERMISSION_DENIED` for a call that the caller's permissions don't allow.
 
 `listen` is required. brownout reads certificates at startup, so a new certificate needs a
 restart.
 
 ### Local socket
 
-The server also serves the API on a local Unix socket, `/run/brownout/brownout.sock`, so that the CLI
-works on the server's host without a certificate. The socket's group is `brownout` and its mode is
-`0660`, so only root and members of the `brownout` group can connect. A caller on the socket has
-the `read` and `command` permissions. The server sends shutdown orders only over mTLS
-connections.
+The server also serves the API on a local Unix socket, `/run/brownout/brownout.sock`, so that the
+CLI works on the server's host without a certificate. The socket's group is `brownout` and its
+mode is `0660`, so only root and members of the `brownout` group can connect. A caller on the socket has
+the `read` and `command` permissions. It doesn't have `shutdown`, so the server rejects a `Watch`
+call on the socket that sets `receive_shutdown_orders`.
 
 ### Client mode and CLI
 
 A client's `[client]` table sets the server URL and the client's certificate, key, and CA. The
-client calls `Watch`, reconnects with backoff when the stream drops, and powers off when it
-receives a `ShutdownOrder`.
+client calls `Watch` with `receive_shutdown_orders` set, reconnects with backoff when the stream
+drops, and powers off when it receives a `ShutdownOrder`.
+
+If the server rejects the call because the client's certificate lacks the `shutdown` permission,
+the client exits with an error message that includes the permission's name. systemd then shows the
+service as failed, so the operator can see that the client isn't receiving shutdown orders.
 
 The CLI uses the same client code:
 

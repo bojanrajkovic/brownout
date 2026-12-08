@@ -191,8 +191,11 @@ A step changes only the readings that it sets. Tests use `SimDriver`, and you ca
 to rehearse an outage:
 
 ```sh
-brownout run --dry-run --driver sim --scenario tests/scenarios/long-outage.toml
+brownout run --config brownout.toml --dry-run --scenario tests/scenarios/long-outage.toml
 ```
+
+`--scenario` replaces the configured driver with the simulator. It requires `--dry-run`, so
+that a simulated outage can't power the host off.
 
 ### Probe
 
@@ -278,9 +281,11 @@ sequenceDiagram
   client's shutdown, so its stream closes within seconds. Clients and the server therefore shut
   down in parallel. The outlet delay gives a client that is slower than the server time to finish before the
   UPS cuts power.
-- **Powering off uses logind over D-Bus.** brownout calls `org.freedesktop.login1.Manager.PowerOff`
-  through `zbus` and `zbus_systemd`. logind emits `PrepareForShutdown` and waits for delay
-  inhibitors, such as the one kubelet takes for graceful node shutdown. A polkit rule lets the
+- **Powering off uses logind over D-Bus.** brownout calls
+  `org.freedesktop.login1.Manager.PowerOffWithFlags` through `zbus` and `zbus_systemd`, with the
+  flag that skips block inhibitors. logind emits `PrepareForShutdown` and still waits for delay
+  inhibitors, such as the one that kubelet takes for graceful node shutdown. logind added the flag
+  in systemd 257, so on older versions brownout falls back to `PowerOff`. A polkit rule lets the
   `brownout` user power off even while other users are logged in or a program holds a block
   inhibitor.
 - **The flag file records that a shutdown has started.** On entering `ShuttingDown`, the server
@@ -306,8 +311,8 @@ sequenceDiagram
 ### Dry-run
 
 With `--dry-run`, brownout logs every action, including the D-Bus call or command it would make,
-instead of performing it. Run it with the real driver to test the policy against a real power cut
-without shutting anything down.
+instead of performing it. It exits after the power-off action. Run it with the real driver to test
+the policy against a real power cut without shutting anything down.
 
 ## gRPC API
 
@@ -492,6 +497,7 @@ built on native GitHub Actions runners. The packages install the same files from
 | `/usr/lib/udev/rules.d/70-brownout.rules` | Gives the `brownout` group access to supported UPS hidraw devices |
 | `/usr/share/polkit-1/rules.d/50-brownout.rules` | Lets the `brownout` user power the host off |
 | `/usr/lib/systemd/system-shutdown/brownout` | Sends the outlet command at the end of shutdown |
+| `/usr/lib/tmpfiles.d/brownout.conf` | Creates `/run/brownout`, which must remain after the service stops so that the shutdown hook can read the flag |
 
 A shared post-install script runs `systemd-sysusers` and `udevadm trigger`. On Fedora, brownout
 runs as `unconfined_service_t`, so it doesn't need its own SELinux policy.
@@ -504,7 +510,8 @@ runs as `unconfined_service_t`, so it doesn't need its own SELinux policy.
 | `src/config.rs` | TOML parsing and validation |
 | `src/driver/` | The `Driver` trait, `HidDriver`, `SimDriver`, and quirks |
 | `src/policy.rs` | The shutdown state machine |
-| `src/shutdown.rs` | Carries out actions, or logs them in dry-run mode |
+| `src/server.rs` | Server mode: passes readings to the policy and carries out its actions |
+| `src/shutdown.rs` | Writes the kill-power flag and powers the host off, or logs each action in dry-run mode |
 | `src/grpc/` | Server, client, permission checks, and model conversions |
 | `src/mqtt/` | Discovery messages and the publisher |
 | `src/telemetry.rs` | journald logging and OTLP metrics |
@@ -517,8 +524,8 @@ precedence, permission checks, model conversions, and the MQTT publish rate.
 
 Integration tests in `tests/` use shared helpers:
 
-- `SimDriver` and scenario files in `tests/scenarios/` drive server mode end to end in dry-run
-  mode.
+- `SimDriver` and scenario files in `tests/scenarios/` drive server mode end to end. A test host
+  records each action that the server requests instead of performing it.
 - `tests/common/tls.rs` generates a throwaway CA and certificates with `rcgen`, so the repository
   doesn't need to store keys.
 - Recorded reports in `tests/fixtures/<model>/` test the HID driver without hardware.

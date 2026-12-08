@@ -19,3 +19,8 @@ It's early. Nothing runs yet.
 
 brownout supports only the UPSes that its author owns. Today that's a CyberPower CP1500PFCLCD on
 USB.
+
+## Design
+
+[docs/design.md](docs/design.md) describes how brownout works: the UPS model, drivers, shutdown
+policy, gRPC API, MQTT output, telemetry, and packaging.

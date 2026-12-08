@@ -63,7 +63,7 @@ pub struct UpsState {
     pub alarms: Alarms,            // ReplaceBattery, Overload, ... as bitflags
     pub battery_charge: Option<Percent>,
     pub runtime: Option<Duration>,
-    pub load: Option<Percent>,
+    pub load: Option<Load>,
     pub real_power: Option<RealPower>,
     pub input_voltage: Option<Volts>,
     // ...
@@ -75,8 +75,9 @@ pub struct RealPower {
 }
 ```
 
-Readings are `Option` because UPS models differ in what they report. `Percent`, `Volts`, and
-`Watts` are newtypes, and `Percent` checks its range when it's built.
+Readings are `Option` because UPS models differ in what they report. `Percent`, `Load`, `Volts`, and
+`Watts` are newtypes that check their range when they're built. `Percent` accepts 0 to 100. `Load`
+accepts any value of zero or greater, because an overloaded UPS reports more than 100%.
 
 When the UPS doesn't report real power, brownout estimates it as load × nominal real power and
 marks it `Estimated`. Consumers then read one value instead of each computing their own. Every
@@ -220,9 +221,9 @@ impl Machine {
 }
 ```
 
-- Events: `Reading(Reading)`, `Tick`, and `ClientDisconnected(name)`.
-- Actions: `OrderClientsShutdown`, `WriteKillPowerFlag`, `PowerOffSelf`, and
-  `Emit(PolicyEvent)`.
+- Events: `Reading`, `Tick`, `ClientJoined(id)`, and `ClientLeft(id)`. A client joins when it
+  connects and asks for shutdown orders.
+- Actions: `StateChanged`, `WriteKillPowerFlag`, `OrderShutdown(id)`, and `PowerOffSelf`.
 
 The caller passes the current time, so tests drive the machine with plain `Instant` values.
 
@@ -427,7 +428,8 @@ brownout publishes:
   input voltage, output voltage, the low and high transfer voltages, and the last self-test
   result.
 - An enum sensor for status: `online`, `on_battery`, or `bypass`.
-- An enum sensor for the policy state: `online`, `on_battery`, or `shutting_down`.
+- An enum sensor for the policy state: `online`, `on_battery`, `shutting_down`, or
+  `powering_off`.
 - A binary sensor that's on while the UPS runs on battery.
 - Buttons for the quick and deep battery tests, and a switch for the beeper.
 
@@ -479,7 +481,7 @@ runs as `unconfined_service_t`, so it doesn't need its own SELinux policy.
 | `src/model.rs` | The UPS model and commands |
 | `src/config.rs` | TOML parsing and validation |
 | `src/driver/` | The `Driver` trait, `HidDriver`, `SimDriver`, and quirks |
-| `src/policy/` | The shutdown state machine |
+| `src/policy.rs` | The shutdown state machine |
 | `src/shutdown.rs` | Carries out actions, or logs them in dry-run mode |
 | `src/grpc/` | Server, client, permission checks, and model conversions |
 | `src/mqtt/` | Discovery messages and the publisher |

@@ -379,12 +379,17 @@ ca   = "/etc/brownout/tls/ca.crt"
 |---|---|
 | `read` | `Watch` |
 | `command` | `RunCommand` |
-| `shutdown` | `Watch` with `receive_shutdown_orders` set |
+| `shutdown` | Setting `receive_shutdown_orders` on `Watch`. That call also needs `read` |
 
 The server returns `PERMISSION_DENIED` for a call that the caller's permissions don't allow.
 
-`listen` is required. brownout reads certificates at startup, so a new certificate needs a
-restart.
+The `[grpc]` table is optional. Without it, the server listens only on the local socket.
+
+brownout reads certificates at startup, so restart it after you replace a certificate.
+
+A key in `[grpc.clients]` is a whole DNS name, and a wildcard is invalid. A certificate with
+several DNS names has the permissions of all of them. The server ignores case when it compares
+DNS names.
 
 ### Local socket
 

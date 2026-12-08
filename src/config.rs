@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
@@ -14,6 +15,7 @@ use std::{fs, io};
 use serde::Deserialize;
 use thiserror::Error;
 
+use crate::grpc::permissions::PermissionMap;
 use crate::policy::{ShutdownPolicy, Triggers};
 
 /// Why brownout couldn't load its config file.
@@ -35,6 +37,8 @@ pub struct ServerConfig {
     pub ups_key: UpsKey,
     pub ups: Ups,
     pub shutdown: Shutdown,
+    /// The network listener for clients. Without it, the server listens only on the local socket.
+    pub grpc: Option<Grpc>,
 }
 
 impl ServerConfig {
@@ -93,6 +97,7 @@ struct RawServerConfig {
     #[serde(default)]
     ups: BTreeMap<UpsKey, Ups>,
     shutdown: Option<Shutdown>,
+    grpc: Option<Grpc>,
 }
 
 impl TryFrom<RawServerConfig> for ServerConfig {
@@ -106,6 +111,7 @@ impl TryFrom<RawServerConfig> for ServerConfig {
                 ups_key,
                 ups,
                 shutdown: raw.shutdown.ok_or(Invalid::NoShutdown)?,
+                grpc: raw.grpc,
             }),
             (None, _) => Err(Invalid::NoUps),
             (Some(_), count) => Err(Invalid::ManyUpses(count)),
@@ -197,6 +203,22 @@ impl TryFrom<RawUps> for Ups {
     }
 }
 
+/// The `[grpc]` table.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Grpc {
+    pub listen: SocketAddr,
+    /// The server's certificate, as a PEM file.
+    pub cert: PathBuf,
+    /// The private key of `cert`, as a PEM file.
+    pub key: PathBuf,
+    /// The CA that signs client certificates, as a PEM file.
+    pub ca: PathBuf,
+    /// The `[grpc.clients]` table.
+    #[serde(default)]
+    pub clients: PermissionMap,
+}
+
 /// The `[shutdown]` table.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "RawShutdown")]
@@ -267,6 +289,7 @@ impl TryFrom<RawShutdown> for Shutdown {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::grpc::permissions::Permissions;
 
     const UPS: &str = r#"
         [ups.rack]
@@ -318,7 +341,30 @@ mod tests {
                     },
                     outlet_off_after: secs(60),
                 },
+                grpc: None,
             }
+        );
+    }
+
+    #[test]
+    fn a_grpc_table_parses() {
+        let grpc = r#"
+            [grpc]
+            listen = "[::]:7000"
+            cert = "/etc/brownout/tls/server.crt"
+            key = "/etc/brownout/tls/server.key"
+            ca = "/etc/brownout/tls/ca.crt"
+
+            [grpc.clients]
+            "client.example.internal" = ["read", "shutdown"]
+        "#;
+
+        let grpc = parse(&[UPS, SHUTDOWN, grpc]).unwrap().grpc.unwrap();
+
+        assert_eq!(grpc.listen, "[::]:7000".parse().unwrap());
+        assert_eq!(
+            grpc.clients.granted_to(["client.example.internal"]),
+            Permissions::READ | Permissions::SHUTDOWN
         );
     }
 

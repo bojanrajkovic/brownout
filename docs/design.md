@@ -428,9 +428,6 @@ task reconnects with backoff and skips stale readings.
   outcome. On a terminal, brownout prints plain text instead. During a shutdown, an OTLP collector
   powered by the same UPS may already be down, so journald has the only full record.
 
-brownout doesn't export traces. Most of its operations are short local steps, and its one long
-operation, the shutdown, runs while a collector powered by the same UPS is going down.
-
 ## Packaging
 
 Each release includes a .deb (cargo-deb) and an RPM (cargo-generate-rpm) for amd64 and arm64,

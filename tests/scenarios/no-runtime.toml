@@ -1,0 +1,6 @@
+# A UPS that doesn't report its runtime.
+
+[[step]]
+at = "0s"
+power_source = "mains"
+battery_charge = 100

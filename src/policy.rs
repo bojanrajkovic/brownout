@@ -242,10 +242,8 @@ impl Machine {
         // A `Lost` reading includes the last snapshot. The machine reads the power source from that
         // snapshot, because the caller sees only the latest reading and can miss the `Live` reading
         // that came before it.
-        let (snapshot, lost) = match reading {
-            Reading::Live(snapshot) => (Some(snapshot), false),
-            Reading::Lost { last, .. } => (last.as_ref(), true),
-        };
+        let snapshot = reading.snapshot();
+        let lost = matches!(reading, Reading::Lost { .. });
         // `None` when the driver has never read the UPS, because then the power source is unknown.
         let on_battery = snapshot.map(|s| s.state.power_source == PowerSource::Battery);
 

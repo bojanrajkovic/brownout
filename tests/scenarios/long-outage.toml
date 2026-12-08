@@ -1,0 +1,16 @@
+# Mains fails at the start and doesn't return. After 30 seconds, the reported runtime drops below
+# five minutes.
+
+[[step]]
+at = "0s"
+power_source = "battery"
+charge_state = "discharging"
+battery_charge = 100
+runtime = "10m"
+load = 35
+input_voltage = 0
+
+[[step]]
+at = "30s"
+battery_charge = 48
+runtime = "280s"

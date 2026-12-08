@@ -24,6 +24,7 @@ use crate::config::{ClientCertificate, Mqtt, UpsKey};
 use crate::driver::thread;
 use crate::model::{Command, Reading};
 use crate::policy::{State, Trigger};
+use crate::telemetry;
 
 /// How often the client pings an idle broker. The broker publishes the last-will message after one
 /// and a half times this long without a packet from the client.
@@ -271,6 +272,7 @@ async fn run(
             };
             if let Err(error) = queued {
                 warn!(%error, "can't queue a message for the MQTT broker");
+                telemetry::counters().mqtt_queue_failures.add(1, &[]);
                 // The session publishes the message again at the next reading.
                 session.forget_published();
             }

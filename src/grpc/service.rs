@@ -20,6 +20,7 @@ use super::proto::{
 use crate::driver::thread;
 use crate::model::{Command, Reading};
 use crate::policy::{ClientId, State, Trigger};
+use crate::telemetry;
 
 /// How many events a `Watch` stream buffers for a caller that reads slowly.
 const STREAM_BUFFER: usize = 16;
@@ -202,6 +203,8 @@ async fn stream_events(
         ..
     } = channels;
 
+    telemetry::counters().grpc_clients.add(1, &[]);
+
     let mut order = None;
     if let Some(id) = client {
         let (send_order, receive_order) = oneshot::channel();
@@ -250,6 +253,7 @@ async fn stream_events(
         };
     }
 
+    telemetry::counters().grpc_clients.add(-1, &[]);
     if let Some(id) = client {
         let _ = clients.send(ClientEvent::Left(id));
     }

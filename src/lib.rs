@@ -11,3 +11,4 @@ pub mod mqtt;
 pub mod policy;
 pub mod server;
 pub mod shutdown;
+pub mod telemetry;

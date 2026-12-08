@@ -7,7 +7,7 @@ use brownout::config::{ClientConfig, Config, DriverConfig, ServerConfig};
 use brownout::grpc::proto::run_command_request::Command as Requested;
 use brownout::grpc::proto::{BatteryTest, RunCommandRequest};
 use brownout::shutdown::{DryRunHost, LocalHost};
-use brownout::{client, server};
+use brownout::{client, server, telemetry};
 use clap::Parser;
 use tracing::error;
 
@@ -28,9 +28,7 @@ const LOCAL_SOCKET: &str = "/run/brownout/brownout.sock";
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .init();
+    telemetry::init_logging();
 
     let result = match cli.command {
         Command::Run(args) => run(args).await,
@@ -75,6 +73,10 @@ async fn run_server(args: RunArgs, mut config: ServerConfig) -> anyhow::Result<(
         // A dry run skips MQTT, because a simulated outage would appear in Home Assistant as a
         // real one.
         config.mqtt = None;
+    } else {
+        // Only a real run exports metrics, because a collector would record a dry run's simulated
+        // outage as a real one.
+        telemetry::init_metrics();
     }
     let options = server::Options {
         poll_interval: POLL_INTERVAL,

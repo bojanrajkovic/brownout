@@ -9,6 +9,7 @@ use tracing::{info, warn};
 
 use super::{Driver, DriverError};
 use crate::model::{Command, DeviceIdentity, Reading, Snapshot};
+use crate::telemetry;
 
 /// A command for the driver thread, and the channel on which the thread sends the command's
 /// result.
@@ -110,6 +111,7 @@ where
         match self.read(now) {
             Ok(snapshot) => {
                 if self.failures > 0 {
+                    telemetry::counters().driver_reconnects.add(1, &[]);
                     info!(
                         ups = %snapshot.identity,
                         failures = self.failures,
@@ -124,6 +126,7 @@ where
             }
             Err(error) => {
                 self.failures = self.failures.saturating_add(1);
+                telemetry::counters().driver_errors.add(1, &[]);
                 let since = *self.lost_since.get_or_insert(now);
                 let ups = self.identity.as_ref().map(tracing::field::display);
                 warn!(ups, %error, failures = self.failures, "reading the UPS failed");

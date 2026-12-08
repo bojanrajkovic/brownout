@@ -18,6 +18,7 @@ use crate::model::UpsState;
 use crate::mqtt;
 use crate::policy::{Action, Event, Machine, MissingReading, ShutdownPolicy, State, Trigger};
 use crate::shutdown::{Host, KillPowerFlag};
+use crate::telemetry;
 
 /// The longest time between two checks of the policy's timers.
 const MAX_TICK: Duration = Duration::from_secs(1);
@@ -78,6 +79,8 @@ pub async fn run(
         mut readings,
         commands,
     } = start_driver(&config.ups.driver, options.poll_interval)?;
+
+    telemetry::observe_ups(&config.ups_key, &readings);
 
     let mut machine = if host.shutdown_in_progress() {
         warn!("resuming the shutdown that an earlier brownout process started");
@@ -171,6 +174,9 @@ pub async fn run(
                     }
                 }
                 Action::PowerOffSelf => {
+                    // The exporter sends metrics on a timer, and the host may be off before the
+                    // next export.
+                    telemetry::flush();
                     host.power_off();
                     if options.stop_after_power_off {
                         return Ok(());

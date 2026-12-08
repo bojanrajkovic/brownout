@@ -84,8 +84,8 @@ accepts any value of zero or greater, because an overloaded UPS reports more tha
 
 When the UPS doesn't report real power, brownout estimates it as load × nominal real power and
 marks it `Estimated`. Consumers then read one value instead of each computing their own. Every
-output includes the real power source: a `source` attribute on the metric, a `real_power_source` field in the
-MQTT state, and an enum field in the gRPC snapshot.
+output includes the real power source: a `source` attribute on the metric, a `real_power_source`
+field in the MQTT state, and an enum field in the gRPC snapshot.
 
 Commands are an enum, so code can only send commands that brownout supports:
 
@@ -551,16 +551,37 @@ failure, up to a minute. When it reconnects, it publishes the latest reading.
 
 ## Telemetry
 
-- **Metrics** go out over OTLP/gRPC. brownout reads the standard `OTEL_EXPORTER_OTLP_*`
-  environment variables, so the TOML file has no telemetry section. Observable gauges report
-  charge, runtime, load, real power, voltages, and on-battery status (0 or 1) from the latest
-  snapshot. While the UPS is lost, these gauges stop reporting, and a separate gauge reports
-  whether the UPS is reachable.
-  Counters track driver errors, reconnects, and failed MQTT publishes, and a gauge counts
-  connected gRPC clients.
+- **Metrics** go out over OTLP/gRPC in server mode. brownout reads the standard
+  `OTEL_EXPORTER_OTLP_*` environment variables, so the TOML file has no telemetry section. It
+  exports only when `OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` is set,
+  because a host without a collector would otherwise log a failed export every minute. If a
+  variable is invalid, brownout logs a warning and runs without metrics. A dry run skips the
+  export, because a collector would record a simulated outage as a real one. Just before brownout
+  powers its host off, it sends the latest metrics without waiting for the collector.
+  Every UPS gauge has a `ups` attribute set to the UPS's config key.
+
+  | Metric | Unit | Reports |
+  | --- | --- | --- |
+  | `brownout.ups.battery.charge` | % | battery charge |
+  | `brownout.ups.battery.voltage` | V | battery voltage |
+  | `brownout.ups.runtime` | s | estimated runtime on battery |
+  | `brownout.ups.load` | % | output load |
+  | `brownout.ups.real_power` | W | real power, with a `source` attribute of `measured` or `estimated` |
+  | `brownout.ups.input.voltage`, `brownout.ups.output.voltage` | V | line voltages |
+  | `brownout.ups.on_battery` | 1 | 1 on battery, otherwise 0 |
+  | `brownout.ups.reachable` | 1 | 1 while brownout can read the UPS, otherwise 0 |
+  | `brownout.driver.errors` | | failed reads of the UPS |
+  | `brownout.driver.reconnects` | | times the UPS responded again after one or more failed reads |
+  | `brownout.mqtt.queue_failures` | | MQTT messages that brownout couldn't queue |
+  | `brownout.grpc.clients` | | open `Watch` calls |
+
+  A gauge exports a value only when the UPS provides it. While the UPS is lost, only
+  `brownout.ups.reachable` reports, because the last values are stale.
 - **Logs** go to journald through `tracing-journald`, with fields such as the UPS name and
-  outcome. On a terminal, brownout prints plain text instead. During a shutdown, an OTLP collector
-  powered by the same UPS may already be down, so journald has the only full record.
+  outcome. brownout uses journald only when systemd connected its stderr to journald; otherwise it
+  prints plain text to stderr. To check, it compares `JOURNAL_STREAM` with stderr's device and
+  inode numbers. During a shutdown, an OTLP collector powered by the same UPS may already
+  be down, so journald has the only full record.
 
 ## Packaging
 

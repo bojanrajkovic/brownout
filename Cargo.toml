@@ -16,6 +16,9 @@ clap = { version = "4.6.10", features = ["derive"] }
 humantime = "2.4.0"
 humantime-serde = "1.1.1"
 hyper-util = { version = "0.1.21", features = ["tokio"] }
+opentelemetry = "0.33.1"
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["grpc-tonic", "metrics", "tls-ring", "tls-roots"] }
+opentelemetry_sdk = "0.33.1"
 prost = "0.14.6"
 prost-types = "0.14.6"
 rumqttc = { version = "0.25.1", default-features = false, features = ["use-rustls-no-provider"] }
@@ -31,6 +34,7 @@ tonic = { version = "0.14.9", features = ["tls-ring"] }
 tonic-prost = "0.14.9"
 tower = { version = "0.5.3", features = ["util"] }
 tracing = "0.1.44"
+tracing-journald = "0.3.2"
 tracing-subscriber = "0.3.23"
 x509-parser = "0.18.1"
 zbus = { version = "6.6.0", default-features = false, features = ["tokio"] }
@@ -44,6 +48,7 @@ pedantic = { level = "warn", priority = -1 }
 
 [dev-dependencies]
 insta = { version = "1.49.0", features = ["json"] }
+opentelemetry_sdk = { version = "0.33.1", features = ["testing"] }
 rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "pem", "ring"] }
 serde_json = "1.0.157"
 tempfile = "3.27.0"

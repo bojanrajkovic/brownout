@@ -25,7 +25,7 @@ opentelemetry_sdk = "0.33.1"
 prost = "0.14.6"
 prost-types = "0.14.6"
 rumqttc = { version = "0.25.1", default-features = false, features = ["use-rustls-no-provider"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std"] }
 rustls-native-certs = "0.8.5"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"

@@ -12,6 +12,7 @@ expression: message
   "runtime": 600,
   "load": 35.0,
   "real_power": 315.0,
+  "real_power_source": "estimated",
   "nominal_real_power": 900.0,
   "input_voltage": 120.0,
   "output_voltage": 120.0,

@@ -39,6 +39,8 @@ pub struct StateMessage {
     runtime: Option<u64>,
     load: Option<f64>,
     real_power: Option<f64>,
+    /// `measured` or `estimated`.
+    real_power_source: Option<&'static str>,
     nominal_real_power: Option<f64>,
     input_voltage: Option<f64>,
     output_voltage: Option<f64>,
@@ -77,6 +79,7 @@ impl StateMessage {
             runtime: ups.runtime.map(|runtime| runtime.as_secs()),
             load: ups.load.map(Load::get),
             real_power: ups.real_power.map(|power| power.watts.get()),
+            real_power_source: ups.real_power.map(|power| power.source.as_str()),
             nominal_real_power: ups.nominal_real_power.map(Watts::get),
             input_voltage: ups.input_voltage.map(Volts::get),
             output_voltage: ups.output_voltage.map(Volts::get),
@@ -111,6 +114,8 @@ impl StateMessage {
             runtime: None,
             load: None,
             real_power: None,
+            // The source changes when the real power appears or disappears.
+            real_power_source: None,
             input_voltage: None,
             output_voltage: None,
             ..self.clone()
@@ -161,5 +166,6 @@ mod tests {
         ));
         assert!(!differs(|ups| ups.runtime = None, State::Online));
         assert!(!differs(|ups| ups.input_voltage = None, State::Online));
+        assert!(!differs(|ups| ups.real_power = None, State::Online));
     }
 }

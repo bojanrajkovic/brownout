@@ -118,7 +118,7 @@ failed read.
 ```mermaid
 flowchart LR
   subgraph thread [driver thread]
-    poll[read every 2 s] -->|error| reopen[reopen with backoff]
+    poll[read every 2 s] -->|error| reopen[reopen at every poll]
     reopen --> poll
   end
   poll -- "watch channel (latest reading)" --> tokio[policy, gRPC, MQTT, metrics]
@@ -398,8 +398,8 @@ sequenceDiagram
 
 ### Dry-run
 
-With `--dry-run`, brownout logs every action, including the D-Bus call or command it would make,
-instead of performing it. It exits after the power-off action. Run it with the real driver to test
+With `--dry-run`, brownout logs every action, such as the power-off, instead of performing it. It
+exits after the power-off action. Run it with the real driver to test
 the policy against a real power cut without shutting anything down.
 
 A dry run skips both listeners. It skips the local socket because a real server on the host may
@@ -580,6 +580,9 @@ topic_prefix = "brownout"            # default
 discovery_prefix = "homeassistant"   # default
 ```
 
+brownout connects over TLS to an `mqtts://` URL and in plaintext to an `mqtt://` URL. `ca`, `cert`, and
+`key` are invalid with an `mqtt://` URL.
+
 | Topic | Contents |
 |---|---|
 | `<prefix>/<ups>/state` | One retained JSON object with every reading |
@@ -591,7 +594,7 @@ message when brownout disconnects. The broker's access control decides who may p
 
 brownout publishes a change to a measurement at most once every 10 seconds, because runtime and
 load change on almost every poll. The measurements are the charge, the runtime, the load, the real
-power, and the voltages. brownout publishes any other change at once.
+power, and the input, output, and battery voltages. brownout publishes any other change at once.
 
 brownout reads the password and the TLS files at startup, and exits if one is unreadable or
 invalid. A dry
@@ -663,8 +666,8 @@ failure, up to a minute. When it reconnects, it publishes the latest reading.
 
   A gauge exports a value only when the UPS provides it. While the UPS is lost, only
   `brownout.ups.reachable` reports, because the last values are stale.
-- **Logs** go to journald through `tracing-journald`, with fields such as the UPS name and
-  outcome. brownout uses journald only when systemd connected its stderr to journald; otherwise it
+- **Logs** go to journald through `tracing-journald`, with fields such as the UPS identity and the
+  error. brownout uses journald only when systemd connected its stderr to journald; otherwise it
   prints plain text to stderr. To check, it compares `JOURNAL_STREAM` with stderr's device and
   inode numbers. During a shutdown, an OTLP collector powered by the same UPS may already
   be down, so journald has the only full record.

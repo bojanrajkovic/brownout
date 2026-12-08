@@ -122,6 +122,8 @@ pub enum Invalid {
     Zero(&'static str),
     #[error("`[mqtt]` has `password_file` but no `username`")]
     PasswordWithoutUsername,
+    #[error("`{0}` in `[mqtt]` applies only to an `mqtts://` URL")]
+    TlsFileWithoutTls(&'static str),
     #[error("`[mqtt]` needs both `cert` and `key`, or neither")]
     HalfClientCertificate,
     #[error("`{0}` in `[mqtt]` must be a topic without `#`, `+`, or a `/` at either end")]
@@ -412,6 +414,13 @@ impl TryFrom<RawMqtt> for Mqtt {
             (None, Some(_)) => return Err(Invalid::PasswordWithoutUsername),
             (None, None) => None,
         };
+        // brownout reads these files only for a TLS connection. When a file is set with an
+        // `mqtt://` URL, the scheme is wrong, and brownout would connect in plaintext.
+        for (key, file) in [("ca", &raw.ca), ("cert", &raw.cert), ("key", &raw.key)] {
+            if file.is_some() && !raw.url.tls {
+                return Err(Invalid::TlsFileWithoutTls(key));
+            }
+        }
         let client_certificate = match (raw.cert, raw.key) {
             (Some(cert), Some(key)) => Some(ClientCertificate { cert, key }),
             (None, None) => None,
@@ -887,6 +896,18 @@ mod tests {
                 password_file: Some(PathBuf::from("/etc/brownout/mqtt-password")),
             })
         );
+    }
+
+    #[test]
+    fn an_mqtt_tls_file_with_a_plaintext_url_is_invalid() {
+        let plaintext = MQTT.replace("mqtts://", "mqtt://");
+
+        for key in ["ca", "cert", "key"] {
+            assert_eq!(
+                error(&[UPS, SHUTDOWN, &plaintext, &format!(r#"{key} = "/file""#)]),
+                format!("`{key}` in `[mqtt]` applies only to an `mqtts://` URL")
+            );
+        }
     }
 
     #[test]

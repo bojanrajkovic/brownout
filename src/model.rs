@@ -161,6 +161,17 @@ pub enum RealPowerSource {
     Estimated,
 }
 
+impl RealPowerSource {
+    /// Returns `measured` or `estimated`, which is how every output spells the source.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Measured => "measured",
+            Self::Estimated => "estimated",
+        }
+    }
+}
+
 /// The real power that the UPS delivers, and whether the UPS measured it or brownout estimated it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RealPower {

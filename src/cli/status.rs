@@ -9,8 +9,7 @@ use brownout::grpc::proto::WatchRequest;
 use brownout::grpc::proto::ups_client::UpsClient;
 use brownout::grpc::proto::watch_event::Event;
 use brownout::model::{
-    Alarms, ChargeState, DeviceIdentity, PowerSource, Reading, RealPowerSource, SelfTestResult,
-    Snapshot, UpsState,
+    Alarms, ChargeState, DeviceIdentity, PowerSource, Reading, SelfTestResult, Snapshot, UpsState,
 };
 use brownout::policy::{State, Trigger};
 use tonic::Status;
@@ -235,13 +234,9 @@ fn battery(state: &UpsState) -> String {
 
 /// Combines the load and the real power, such as `35% (315 W, estimated)`.
 fn load(state: &UpsState) -> Option<String> {
-    let power = state.real_power.map(|power| {
-        let source = match power.source {
-            RealPowerSource::Measured => "measured",
-            RealPowerSource::Estimated => "estimated",
-        };
-        format!("{:.0} W, {source}", power.watts.get())
-    });
+    let power = state
+        .real_power
+        .map(|power| format!("{:.0} W, {}", power.watts.get(), power.source.as_str()));
 
     match (state.load, power) {
         (Some(load), Some(power)) => Some(format!("{:.0}% ({power})", load.get())),

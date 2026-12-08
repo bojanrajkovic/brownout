@@ -238,7 +238,7 @@ impl Host for DryRunHost {
     }
 
     fn power_off(&mut self) {
-        info!("dry run: would call org.freedesktop.login1.Manager.PowerOff");
+        info!("dry run: would power the host off through logind");
     }
 }
 

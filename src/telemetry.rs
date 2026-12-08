@@ -19,7 +19,7 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
 use crate::config::UpsKey;
-use crate::model::{Load, Percent, PowerSource, Reading, RealPowerSource, UpsState, Volts};
+use crate::model::{Load, Percent, PowerSource, Reading, UpsState, Volts};
 
 /// The name of the meter that creates every brownout instrument.
 const METER: &str = "brownout";
@@ -247,10 +247,7 @@ pub fn register_ups_gauges(meter: &Meter, key: &UpsKey, readings: &watch::Receiv
             if let Reading::Live(snapshot) = &*power_readings.borrow()
                 && let Some(power) = snapshot.state.real_power
             {
-                let source = match power.source {
-                    RealPowerSource::Measured => "measured",
-                    RealPowerSource::Estimated => "estimated",
-                };
+                let source = power.source.as_str();
                 let mut attributes = power_attributes.to_vec();
                 attributes.push(KeyValue::new("source", source));
                 observer.observe(power.watts.get(), &attributes);

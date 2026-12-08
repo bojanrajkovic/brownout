@@ -321,8 +321,8 @@ sequenceDiagram
 
 - **Client disconnects mean "shutting down".** systemd stops the brownout client early in the
   client's shutdown, so its stream closes within seconds. Clients and the server therefore shut
-  down in parallel. The outlet delay gives a client that is slower than the server time to finish before the
-  UPS cuts power.
+  down in parallel. The outlet delay lets a client that shuts down more slowly than the server
+  finish before the UPS cuts power.
 - **Powering off uses logind over D-Bus.** brownout calls
   `org.freedesktop.login1.Manager.PowerOffWithFlags` through `zbus` and `zbus_systemd`, with the
   flag that skips block inhibitors. logind emits `PrepareForShutdown` and still waits for delay
@@ -453,9 +453,9 @@ DNS names.
 
 The server also serves the API on a local Unix socket, `/run/brownout/brownout.sock`, so that the
 CLI works on the server's host without a certificate. The socket's group is `brownout` and its
-mode is `0660`, so only root and members of the `brownout` group can connect. A caller on the socket has
-the `read` and `command` permissions. It doesn't have `shutdown`, so the server rejects a `Watch`
-call on the socket that sets `receive_shutdown_orders`.
+mode is `0660`, so only root and members of the `brownout` group can connect. A caller on the
+socket has the `read` and `command` permissions. It doesn't have `shutdown`, so the server rejects
+a `Watch` call on the socket that sets `receive_shutdown_orders`.
 
 If another server is listening on the socket, brownout exits, because two servers must not run
 on one host. If brownout can't create the socket for any other reason, it logs the error and runs
@@ -632,21 +632,38 @@ failure, up to a minute. When it reconnects, it publishes the latest reading.
 
 ## Packaging
 
-Each release includes a .deb (cargo-deb) and an RPM (cargo-generate-rpm) for amd64 and arm64,
-built on native GitHub Actions runners. The packages install the same files from `packaging/`:
+Each release includes a .deb (cargo-deb) and an RPM (cargo-generate-rpm) for amd64 and arm64.
+When you push a tag that starts with `v`, the release workflow builds the packages on native
+GitHub Actions runners and attaches them to a GitHub release. The workflow fails if the tag
+doesn't match the version in `Cargo.toml`. The release stays a draft until the packages for both
+architectures are attached. The runners use the oldest Ubuntu image, so that the binary runs on hosts
+with an older glibc. The packages install the same files from `packaging/`:
 
 | Path | Purpose |
 |---|---|
 | `/usr/bin/brownout` | The binary |
 | `/usr/lib/systemd/system/brownout.service` | Runs `brownout run` with systemd sandboxing |
 | `/usr/lib/sysusers.d/brownout.conf` | Creates the `brownout` user |
-| `/usr/lib/udev/rules.d/70-brownout.rules` | Gives the `brownout` group access to supported UPS hidraw devices |
+| `/usr/lib/udev/rules.d/70-brownout.rules` | Gives the `brownout` group access to the hidraw device of a CyberPower UPS |
 | `/usr/share/polkit-1/rules.d/50-brownout.rules` | Lets the `brownout` user power the host off |
-| `/usr/lib/systemd/system-shutdown/brownout` | Sends the outlet command at the end of shutdown |
-| `/usr/lib/tmpfiles.d/brownout.conf` | Creates `/run/brownout`, which must remain after the service stops so that the shutdown hook can read the flag |
+| `/usr/lib/systemd/system-shutdown/brownout` | Runs `brownout kill-power` at the end of a power-off, if the flag file exists |
+| `/usr/lib/tmpfiles.d/brownout.conf` | Creates `/etc/brownout` and `/run/brownout`. `/run/brownout` must remain after the service stops so that the shutdown hook can read the flag |
 
-A shared post-install script runs `systemd-sysusers` and `udevadm trigger`. On Fedora, brownout
-runs as `unconfined_service_t`, so it doesn't need its own SELinux policy.
+A shared post-install script creates the user and the two directories, reloads systemd and the
+udev rules, and restarts the service if it's running. It doesn't enable the service, because
+brownout needs a config file first. Removing the package stops and disables the service.
+
+`/etc/brownout` belongs to root and the `brownout` group, with mode `0750`. The service reads the
+config file, the TLS keys, and the MQTT password file as a member of that group, so set the
+group of those files to `brownout` and their mode to `0640`.
+
+The packages need polkit 121 or later, which reads the JavaScript rule that lets `brownout` power
+the host off. On Fedora,
+brownout runs as `unconfined_service_t`, so it doesn't need its own SELinux policy.
+
+The unit's sandbox restricts brownout to hidraw devices, write access to `/run/brownout`, and
+Unix, IP, and netlink sockets. The unit starts before the network is online, because the server
+must read the UPS as soon as it starts. Set the `OTEL_EXPORTER_OTLP_*` variables in a drop-in file for the unit.
 
 ## Source layout and tests
 
@@ -666,8 +683,8 @@ runs as `unconfined_service_t`, so it doesn't need its own SELinux policy.
 | `proto/brownout/v1/` | The gRPC schema |
 | `packaging/` | Files the .deb and RPM install |
 
-Unit tests are in the same files as the code they test. They cover the state machine's transitions, quirk
-precedence, permission checks, model conversions, and the MQTT publish rate.
+Unit tests are in the same files as the code they test. They cover the state machine's
+transitions, HID report decoding, permission checks, model conversions, and the MQTT publish rate.
 
 Integration tests in `tests/` use shared helpers:
 

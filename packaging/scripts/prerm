@@ -1,0 +1,8 @@
+#!/bin/sh
+# dpkg runs this script before it removes or upgrades the package. During an upgrade, the service
+# stays running until the post-install script restarts it.
+set -e
+
+if [ "$1" = remove ]; then
+    systemctl disable --now brownout.service || true
+fi

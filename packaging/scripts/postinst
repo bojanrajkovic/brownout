@@ -1,0 +1,13 @@
+#!/bin/sh
+# dpkg and rpm run this script after they install the package's files.
+set -e
+
+systemd-sysusers brownout.conf
+systemd-tmpfiles --create brownout.conf
+
+# These commands fail where systemd or udev isn't running, such as in a container build.
+systemctl daemon-reload || true
+# `try-restart` restarts the service only if it's running, so an upgrade starts the new binary.
+systemctl try-restart brownout.service || true
+udevadm control --reload || true
+udevadm trigger --subsystem-match=hidraw || true

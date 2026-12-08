@@ -1,0 +1,13 @@
+// Lets the brownout user power the host off, even while other users are logged in or a program
+// holds a block inhibitor.
+polkit.addRule(function (action, subject) {
+    var powerOff = [
+        "org.freedesktop.login1.power-off",
+        "org.freedesktop.login1.power-off-multiple-sessions",
+        "org.freedesktop.login1.power-off-ignore-inhibit",
+    ];
+
+    if (subject.user == "brownout" && powerOff.indexOf(action.id) >= 0) {
+        return polkit.Result.YES;
+    }
+});

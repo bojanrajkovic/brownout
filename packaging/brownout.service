@@ -1,0 +1,48 @@
+[Unit]
+Description=brownout UPS monitor
+Documentation=https://github.com/bojanrajkovic/brownout
+# brownout starts before the network is online, because the server must read the UPS as soon as
+# it starts. It retries network connections that fail.
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/brownout run
+User=brownout
+Group=brownout
+Restart=always
+RestartSec=5
+
+# The kill-power flag and the local socket are in this directory. tmpfiles.d creates
+# it, so that it remains after the service stops and the shutdown hook can read the flag.
+ReadWritePaths=/run/brownout
+
+# The server reads the UPS through a hidraw device.
+DevicePolicy=closed
+DeviceAllow=char-hidraw rw
+
+# brownout uses Unix sockets for D-Bus and the local socket, and IP sockets for gRPC, MQTT, and
+# OTLP. The name resolver uses netlink to list the host's own addresses.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+CapabilityBoundingSet=
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHome=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectProc=invisible
+ProtectSystem=strict
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target

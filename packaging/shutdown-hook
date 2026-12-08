@@ -1,0 +1,11 @@
+#!/bin/sh
+# systemd runs this script at the end of a shutdown, after it has stopped every service. The
+# first argument is the shutdown type, such as `poweroff` or `reboot`. If brownout started a
+# power-off, this script runs `brownout kill-power`, which commands the UPS to cut power to its
+# outlets.
+
+flag=/run/brownout/killpower
+
+if [ "$1" = poweroff ] && [ -e "$flag" ]; then
+    exec /usr/bin/brownout kill-power --flag "$flag"
+fi

@@ -60,3 +60,42 @@ toml = "1.2.3"
 
 [build-dependencies]
 tonic-prost-build = "0.14.9"
+
+[package.metadata.deb]
+maintainer = "brownout maintainers <bojanrajkovic@users.noreply.github.com>"
+section = "admin"
+# polkitd 121 is the first version that reads JavaScript rules.
+depends = "$auto, systemd, polkitd (>= 121)"
+maintainer-scripts = "packaging/scripts"
+assets = [
+    ["target/release/brownout", "usr/bin/", "755"],
+    ["packaging/brownout.service", "usr/lib/systemd/system/", "644"],
+    ["packaging/sysusers.conf", "usr/lib/sysusers.d/brownout.conf", "644"],
+    ["packaging/tmpfiles.conf", "usr/lib/tmpfiles.d/brownout.conf", "644"],
+    ["packaging/udev.rules", "usr/lib/udev/rules.d/70-brownout.rules", "644"],
+    ["packaging/polkit.rules", "usr/share/polkit-1/rules.d/50-brownout.rules", "644"],
+    ["packaging/shutdown-hook", "usr/lib/systemd/system-shutdown/brownout", "755"],
+]
+
+[package.metadata.generate-rpm]
+post_install_script = "packaging/scripts/postinst"
+# rpm passes 0 as the first argument when it removes the package, and 1 when it upgrades the
+# package.
+pre_uninstall_script = '''
+if [ "$1" -eq 0 ]; then
+    systemctl disable --now brownout.service || true
+fi
+'''
+assets = [
+    { source = "target/release/brownout", dest = "/usr/bin/brownout", mode = "755" },
+    { source = "packaging/brownout.service", dest = "/usr/lib/systemd/system/brownout.service", mode = "644" },
+    { source = "packaging/sysusers.conf", dest = "/usr/lib/sysusers.d/brownout.conf", mode = "644" },
+    { source = "packaging/tmpfiles.conf", dest = "/usr/lib/tmpfiles.d/brownout.conf", mode = "644" },
+    { source = "packaging/udev.rules", dest = "/usr/lib/udev/rules.d/70-brownout.rules", mode = "644" },
+    { source = "packaging/polkit.rules", dest = "/usr/share/polkit-1/rules.d/50-brownout.rules", mode = "644" },
+    { source = "packaging/shutdown-hook", dest = "/usr/lib/systemd/system-shutdown/brownout", mode = "755" },
+]
+
+[package.metadata.generate-rpm.requires]
+systemd = "*"
+polkit = ">= 121"

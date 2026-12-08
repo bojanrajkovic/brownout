@@ -3,17 +3,17 @@
 brownout monitors a UPS and shuts down the hosts it powers before the battery runs out. It's a
 replacement for [Network UPS Tools](https://networkupstools.org/) (NUT), written in Rust.
 
-It's early. Nothing runs yet.
+It's early. The simulator, the shutdown policy, gRPC, and MQTT work. The USB HID driver is
+untested on a real UPS.
 
 ## What it does
 
-- Reads USB HID UPSes through the kernel's hidraw device. A quirks table corrects values from
-  UPSes that deviate from the HID Power Device spec.
+- Reads USB HID UPSes through the kernel's hidraw device.
 - Shuts hosts down in the order set by a policy in one TOML file, and can dry-run the policy
   against a simulated UPS.
 - Streams UPS state to client hosts over gRPC with mutual TLS.
 - Publishes UPS state to MQTT with Home Assistant discovery.
-- Exports traces, metrics, and logs over OpenTelemetry (OTLP).
+- Exports metrics over OpenTelemetry (OTLP) and writes logs to journald.
 
 ## Hardware
 
@@ -33,6 +33,16 @@ installs the versions that `mise.toml` pins:
 ```sh
 mise install
 cargo build --release
+```
+
+To build the .deb and the RPM, install [cargo-deb](https://github.com/kornelski/cargo-deb) and
+[cargo-generate-rpm](https://github.com/cat-in-136/cargo-generate-rpm). Each tool packages the
+release binary that `cargo build --release` produced:
+
+```sh
+cargo install cargo-deb cargo-generate-rpm
+cargo deb --no-build
+cargo generate-rpm
 ```
 
 ## License

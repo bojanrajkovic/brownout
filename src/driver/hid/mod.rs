@@ -285,18 +285,41 @@ mod tests {
     }
 
     /// Builds a driver from the files that `brownout probe --dump` wrote for a real UPS.
-    fn recorded(model: &str, quirks: &[Quirk]) -> HidDriver<FakeTransport> {
+    /// `identity` must be the identity of that UPS, because the driver applies only the quirks
+    /// that match `identity`.
+    fn recorded(
+        identity: DeviceIdentity,
+        directory: &str,
+        quirks: &[Quirk],
+    ) -> HidDriver<FakeTransport> {
         let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures")
-            .join(model);
+            .join(directory);
         let (descriptor, reports) = fixture::load(&directory);
 
-        HidDriver::new(identity(), &descriptor, FakeTransport::new(reports), quirks).unwrap()
+        HidDriver::new(identity, &descriptor, FakeTransport::new(reports), quirks).unwrap()
+    }
+
+    /// Builds a driver for the CP1500PFCLCD fixture with the built-in quirks and `configured`,
+    /// as the server does.
+    fn cp1500pfclcd(configured: &[Quirk]) -> HidDriver<FakeTransport> {
+        let identity = DeviceIdentity {
+            vendor_id: 0x0764,
+            product_id: 0x0501,
+            model: "CP1500PFCLCD".to_owned(),
+            serial: Some("000000000000".to_owned()),
+        };
+
+        recorded(
+            identity,
+            "cyberpower-cp1500pfclcd",
+            &quirk::table(configured),
+        )
     }
 
     #[test]
     fn the_driver_reads_a_cyberpower_cp1500pfclcd() {
-        let mut driver = recorded("cyberpower-cp1500pfclcd", &[]);
+        let mut driver = cp1500pfclcd(&[]);
 
         let state = driver.read().unwrap();
 
@@ -328,7 +351,7 @@ mod tests {
 
     #[test]
     fn the_driver_sends_a_cyberpower_cp1500pfclcd_its_shutdown_delay_in_minutes() {
-        let mut driver = recorded("cyberpower-cp1500pfclcd", &[]);
+        let mut driver = cp1500pfclcd(&[]);
 
         driver
             .command(Command::ShutdownReturn {
@@ -345,13 +368,13 @@ mod tests {
     fn a_scale_fix_multiplies_only_the_voltage_that_value_selects() {
         let quirk: Quirk = toml::from_str(
             r#"
-            vendor_id = 0x1234
-            model = "Made-up UPS"
+            vendor_id = 0x0764
+            model = "CP1500PFCLCD"
             fixes = [{ fix = "scale", value = "battery_voltage", factor = 1.5 }]
             "#,
         )
         .unwrap();
-        let mut driver = recorded("cyberpower-cp1500pfclcd", &[quirk]);
+        let mut driver = cp1500pfclcd(&[quirk]);
 
         let state = driver.read().unwrap();
 
@@ -361,7 +384,7 @@ mod tests {
 
     #[test]
     fn a_shutdown_delay_rounds_up_to_the_next_step_of_the_field() {
-        let mut driver = recorded("cyberpower-cp1500pfclcd", &[]);
+        let mut driver = cp1500pfclcd(&[]);
 
         driver
             .command(Command::ShutdownReturn {
@@ -376,7 +399,7 @@ mod tests {
 
     #[test]
     fn a_shutdown_command_sends_the_shutdown_delay_when_the_ups_rejects_the_startup_delay() {
-        let mut driver = recorded("cyberpower-cp1500pfclcd", &[]);
+        let mut driver = cp1500pfclcd(&[]);
 
         // Each field's maximum is 32,767 minutes, so the startup delay of 32,768 minutes is out
         // of range.
@@ -391,7 +414,7 @@ mod tests {
 
     #[test]
     fn a_shutdown_command_returns_a_transient_error_from_the_startup_delay_write() {
-        let mut driver = recorded("cyberpower-cp1500pfclcd", &[]);
+        let mut driver = cp1500pfclcd(&[]);
         // The fake transport returns an I/O error for a report that it doesn't have.
         driver.transport.reports.remove(&0x16);
 

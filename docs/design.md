@@ -346,6 +346,14 @@ ca   = "/etc/brownout/tls/ca.crt"
 `listen` is required. brownout reads certificates at startup, so a new certificate needs a
 restart.
 
+### Local socket
+
+The server also serves the API on a local Unix socket, `/run/brownout/brownout.sock`, so that the CLI
+works on the server's host without a certificate. The socket's group is `brownout` and its mode is
+`0660`, so only root and members of the `brownout` group can connect. A caller on the socket has
+the `read` and `command` permissions. The server sends shutdown orders only over mTLS
+connections.
+
 ### Client mode and CLI
 
 A client's `[client]` table sets the server URL and the client's certificate, key, and CA. The
@@ -359,6 +367,10 @@ brownout status [--follow]
 brownout test-battery quick|deep
 brownout beeper on|off
 ```
+
+On the server's host, the CLI connects to the local socket. On any other host, it connects over
+mTLS with the settings in the `[client]` table. The `--server`, `--cert`, `--key`, and `--ca`
+flags override those settings, so the CLI also works on a host without a brownout config.
 
 ## MQTT and Home Assistant
 

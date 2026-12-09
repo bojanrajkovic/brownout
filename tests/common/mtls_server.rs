@@ -25,6 +25,8 @@ use crate::tls::{Ca, ServerFiles};
 /// The server has its own runtime, so that stopping the runtime also stops the listener.
 pub struct Server {
     pub url: ServerUrl,
+    /// The loopback port that the server listens on.
+    pub port: u16,
     pub ca: Ca,
     pub host: RecordingHost,
     /// The result of `server::run`.
@@ -91,6 +93,7 @@ impl Server {
 
         Self {
             url: format!("https://localhost:{port}").parse().unwrap(),
+            port,
             ca,
             host,
             task,

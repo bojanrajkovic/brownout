@@ -55,6 +55,12 @@ impl Ca {
         }
     }
 
+    /// Returns the CA's certificate as PEM.
+    #[allow(dead_code, reason = "only some test binaries read the CA certificate")]
+    pub fn pem(&self) -> &str {
+        &self.pem
+    }
+
     /// Writes the CA's certificate and a server certificate for `localhost` to `directory`.
     pub fn write_server_files(&self, directory: &Path) -> ServerFiles {
         let signed = self.sign("localhost");

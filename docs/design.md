@@ -502,6 +502,19 @@ The `[grpc]` table is optional. Without it, the server listens only on the local
 brownout reads certificates at startup, so restart it after you replace a certificate. It exits
 if a TLS file is unreadable or invalid, or if it can't listen on the `listen` address.
 
+#### Key exchange
+
+brownout's TLS library is rustls with the `aws-lc-rs` cryptography backend. Both the gRPC and the
+MQTT clients offer the `X25519MLKEM768` key exchange group first. That group combines X25519
+with ML-KEM-768, a post-quantum key encapsulation mechanism, so a recorded session stays private
+even if a quantum computer later breaks X25519.
+
+The server selects the group that the client sent a key share for. A client that prefers another
+group, or doesn't support `X25519MLKEM768`, negotiates X25519 or a NIST curve.
+
+Certificates use classical signatures, such as ECDSA, because rustls doesn't verify ML-DSA
+certificates.
+
 A key in `[grpc.clients]` is a whole DNS name, and a wildcard is invalid. A certificate with
 several DNS names has the permissions of all of them. The server ignores case when it compares
 DNS names.
@@ -754,6 +767,9 @@ Integration tests in `tests/` use shared helpers:
   records each action that the server requests instead of performing it.
 - `tests/common/tls.rs` generates a throwaway CA and certificates with `rcgen`, so the repository
   doesn't need to store keys.
+- `tests/post_quantum.rs` checks that the server accepts a gRPC client that supports only
+  `X25519MLKEM768`, and that the gRPC client offers that group first to a server that prefers
+  X25519.
 - Recorded reports in `tests/fixtures/<model>/` test the HID driver without hardware.
 - `insta` snapshots check the discovery message and the state JSON.
 - `proptest` property tests generate inputs for the code whose rules are simple to state and easy

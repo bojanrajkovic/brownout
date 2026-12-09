@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use backon::{BackoffBuilder, ExponentialBuilder};
 use thiserror::Error;
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::time::{Instant, sleep_until, timeout_at};
 use tonic::transport::Endpoint;
 use tonic::{Code, Status, Streaming};
@@ -38,6 +39,8 @@ pub enum ClientError {
     ReadTls(#[from] ReadTlsError),
     #[error("the TLS files are invalid")]
     InvalidTls(#[source] tonic::transport::Error),
+    #[error("can't listen for SIGHUP")]
+    Signal(#[source] std::io::Error),
     #[error("the server won't send shutdown orders to this client: {0}")]
     Denied(String),
 }
@@ -117,8 +120,12 @@ pub async fn run(
     options: Options,
     mut host: impl Host,
 ) -> Result<(), ClientError> {
-    let tls = ClientTls::read(&config.cert, &config.key, &config.ca)?;
-    let endpoint = network_endpoint(&config.server, tls).map_err(ClientError::InvalidTls)?;
+    // The client reads its TLS files before each attempt to connect, so it doesn't reload them on
+    // SIGHUP. It still installs a SIGHUP handler, because an unhandled SIGHUP terminates the
+    // process.
+    let _hangups = signal(SignalKind::hangup()).map_err(ClientError::Signal)?;
+    // `run` returns an error here if the client starts with unreadable or invalid TLS files.
+    endpoint(&config)?;
     let mut link = Link::new(config.server_lost_grace);
     let mut delays = reconnect_delays();
     info!(server = %config.server, "watching the server for shutdown orders");
@@ -133,7 +140,7 @@ pub async fn run(
             return power_off(&mut host, options).await;
         }
 
-        let opening = open(&endpoint);
+        let opening = open(&config);
         let opened = match deadline {
             // If the deadline passes first, the next iteration powers the host off.
             Some(at) => match timeout_at(at, opening).await {
@@ -195,9 +202,20 @@ enum OpenError {
     Unreachable(String),
 }
 
+/// Reads the TLS files and builds an endpoint for the server URL in `config`.
+fn endpoint(config: &ClientConfig) -> Result<Endpoint, ClientError> {
+    let tls = ClientTls::read(&config.cert, &config.key, &config.ca)?;
+
+    network_endpoint(&config.server, tls).map_err(ClientError::InvalidTls)
+}
+
 /// Connects to the server and calls `Watch` with `receive_shutdown_orders` set.
-async fn open(endpoint: &Endpoint) -> Result<Streaming<WatchEvent>, OpenError> {
-    let channel = endpoint
+///
+/// Each call reads the TLS files, so a connection that starts after a certificate is replaced
+/// uses the new certificate.
+async fn open(config: &ClientConfig) -> Result<Streaming<WatchEvent>, OpenError> {
+    let channel = endpoint(config)
+        .map_err(|error| OpenError::Unreachable(format!("{error:?}")))?
         .connect()
         .await
         .map_err(|error| OpenError::Unreachable(format!("{error:?}")))?;

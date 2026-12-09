@@ -499,8 +499,18 @@ certificate whose names aren't in the map has no permissions, so the server deni
 
 The `[grpc]` table is optional. Without it, the server listens only on the local socket.
 
-brownout reads certificates at startup, so restart it after you replace a certificate. It exits
-if a TLS file is unreadable or invalid, or if it can't listen on the `listen` address.
+brownout reads the three TLS files at startup. It exits if a file is unreadable or invalid, or if
+it can't listen on the `listen` address.
+
+#### Replacing a certificate
+
+After you replace a TLS file, send the server SIGHUP, for example with
+`systemctl reload brownout`. The server reads the three files again and uses them for connections
+that start afterwards. Open connections continue with the certificate they started with, so a
+reload doesn't disconnect clients or restart the shutdown policy's timers.
+
+If a file is unreadable or invalid at a reload, the server logs an error, and new connections use
+the TLS settings from the last successful read.
 
 #### Key exchange
 
@@ -546,7 +556,11 @@ server_lost_grace = "60s" # optional
 
 The URL has the form `https://host:port`, and the server's certificate must have the URL's host
 as a DNS name. `[client]` is the only table in a client's config file. The client exits if a TLS
-file is unreadable or invalid.
+file is unreadable or invalid at startup.
+
+The client reads the TLS files each time it connects, so its next connection uses a replaced
+certificate. You don't have to signal the client. If a file is unreadable or invalid when the
+client connects, the client logs a warning and tries again.
 
 The client calls `Watch` with `receive_shutdown_orders` set and powers off when it receives a
 `ShutdownOrder`. When the stream drops, the client reconnects. It waits one second before the
@@ -596,8 +610,9 @@ is also passed.
 
 ## MQTT and Home Assistant
 
-brownout uses `rumqttc-v4-next` to publish UPS state to any MQTT 3.1.1 broker. It uses only features every
-broker has: retained messages, a last-will message, and password or client-certificate auth.
+brownout uses `rumqttc-v4-next` to publish UPS state to any MQTT 3.1.1 broker. It uses only
+features every broker has: retained messages, a last-will message, and password or
+client-certificate auth.
 
 ```toml
 [mqtt]
@@ -767,6 +782,8 @@ Integration tests in `tests/` use shared helpers:
   records each action that the server requests instead of performing it.
 - `tests/common/tls.rs` generates a throwaway CA and certificates with `rcgen`, so the repository
   doesn't need to store keys.
+- `tests/reload.rs` replaces a running server's TLS files, sends SIGHUP, and connects with a
+  client that trusts only the new CA.
 - `tests/post_quantum.rs` checks that the server accepts a gRPC client that supports only
   `X25519MLKEM768`, and that the gRPC client offers that group first to a server that prefers
   X25519.

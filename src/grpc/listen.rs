@@ -6,13 +6,23 @@ use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::{VerifierBuilderError, WebPkiClientVerifier};
+use rustls::{RootCertStore, ServerConfig};
 use thiserror::Error;
 use tokio::net::UnixListener;
-use tokio_stream::wrappers::UnixListenerStream;
+use tokio::sync::{mpsc, watch};
+use tokio::time::timeout;
+use tokio_rustls::TlsAcceptor;
+use tokio_stream::StreamExt;
+use tokio_stream::wrappers::{ReceiverStream, UnixListenerStream};
+use tonic::transport::Server;
 use tonic::transport::server::TcpIncoming;
-use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
+use tracing::{debug, warn};
 
 use super::proto::ups_server::UpsServer;
 use super::service::UpsService;
@@ -23,6 +33,9 @@ pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 
 /// How long each side waits for a ping's reply before it drops the connection.
 pub const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How long a client has to finish its TLS handshake.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The socket's file mode. The owner and the group can connect.
 const SOCKET_MODE: u32 = 0o660;
@@ -70,13 +83,17 @@ pub async fn serve_local(
         .await
 }
 
-/// The reason the network listener couldn't start.
+/// The reason the network listener couldn't start, or couldn't reload its TLS files.
 #[derive(Debug, Error)]
 pub enum ListenError {
     #[error("can't read the TLS file {}", path.display())]
     ReadTlsFile { path: PathBuf, source: io::Error },
-    #[error("the TLS files are invalid")]
-    Tls(#[source] tonic::transport::Error),
+    #[error("the TLS file {} has no valid PEM {kind}", path.display())]
+    InvalidPem { path: PathBuf, kind: &'static str },
+    #[error("can't use the CA file to verify client certificates")]
+    ClientCa(#[source] VerifierBuilderError),
+    #[error("can't use the certificate with the private key")]
+    Identity(#[source] rustls::Error),
     #[error("can't listen on {address}")]
     Bind {
         address: SocketAddr,
@@ -84,11 +101,92 @@ pub enum ListenError {
     },
 }
 
+/// The paths of the server's certificate, its key, and the CA that signs client certificates.
+#[derive(Debug, Clone)]
+struct TlsFiles {
+    cert: PathBuf,
+    key: PathBuf,
+    ca: PathBuf,
+}
+
+impl TlsFiles {
+    /// Reads the files and builds the TLS settings for new connections.
+    fn load(&self) -> Result<Arc<ServerConfig>, ListenError> {
+        let read = |path: &PathBuf| {
+            fs::read(path).map_err(|source| ListenError::ReadTlsFile {
+                path: path.clone(),
+                source,
+            })
+        };
+        let certificates = |path: &PathBuf| {
+            let invalid = || ListenError::InvalidPem {
+                path: path.clone(),
+                kind: "certificate",
+            };
+            let certificates = CertificateDer::pem_slice_iter(&read(path)?)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| invalid())?;
+            if certificates.is_empty() {
+                return Err(invalid());
+            }
+
+            Ok(certificates)
+        };
+
+        let mut roots = RootCertStore::empty();
+        for certificate in certificates(&self.ca)? {
+            roots
+                .add(certificate)
+                .map_err(|_| ListenError::InvalidPem {
+                    path: self.ca.clone(),
+                    kind: "certificate",
+                })?;
+        }
+        let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
+            .build()
+            .map_err(ListenError::ClientCa)?;
+        let key = PrivateKeyDer::from_pem_slice(&read(&self.key)?).map_err(|_| {
+            ListenError::InvalidPem {
+                path: self.key.clone(),
+                kind: "private key",
+            }
+        })?;
+        let mut config = ServerConfig::builder()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(certificates(&self.cert)?, key)
+            .map_err(ListenError::Identity)?;
+        config.alpn_protocols = vec![b"h2".to_vec()];
+
+        Ok(Arc::new(config))
+    }
+}
+
 /// A network listener that has bound its address and loaded its TLS files. [`serve_network`]
 /// starts serving on it.
 pub struct NetworkListener {
     incoming: TcpIncoming,
-    server: Server,
+    tls: watch::Receiver<Arc<ServerConfig>>,
+}
+
+/// Replaces the TLS settings that a [`NetworkListener`] uses for new connections.
+pub struct TlsReloader {
+    files: TlsFiles,
+    tls: watch::Sender<Arc<ServerConfig>>,
+}
+
+impl TlsReloader {
+    /// Reads the TLS files again. Connections that start after this call use the new files, and
+    /// open connections continue with the files they started with.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ListenError`] if a file can't be read or is invalid. The listener then continues
+    /// to use the TLS settings from the last successful read.
+    pub fn reload(&self) -> Result<(), ListenError> {
+        self.tls.send_replace(self.files.load()?);
+
+        Ok(())
+    }
 }
 
 /// Binds the address in `config` and reads the server's certificate, its key, and the CA that
@@ -98,21 +196,13 @@ pub struct NetworkListener {
 ///
 /// Returns [`ListenError`] if a TLS file can't be read or is invalid, or if the address can't be
 /// bound.
-pub fn bind_network(config: &Grpc) -> Result<NetworkListener, ListenError> {
-    let read = |path: &PathBuf| {
-        fs::read(path).map_err(|source| ListenError::ReadTlsFile {
-            path: path.clone(),
-            source,
-        })
+pub fn bind_network(config: &Grpc) -> Result<(NetworkListener, TlsReloader), ListenError> {
+    let files = TlsFiles {
+        cert: config.cert.clone(),
+        key: config.key.clone(),
+        ca: config.ca.clone(),
     };
-    let tls = ServerTlsConfig::new()
-        .identity(Identity::from_pem(read(&config.cert)?, read(&config.key)?))
-        .client_ca_root(Certificate::from_pem(read(&config.ca)?));
-    let server = Server::builder()
-        .tls_config(tls)
-        .map_err(ListenError::Tls)?
-        .http2_keepalive_interval(Some(KEEPALIVE_INTERVAL))
-        .http2_keepalive_timeout(Some(KEEPALIVE_TIMEOUT));
+    let (sender, receiver) = watch::channel(files.load()?);
     // Each event is a small write, so the listener sets `TCP_NODELAY` to send it immediately.
     let incoming = TcpIncoming::bind(config.listen)
         .map_err(|source| ListenError::Bind {
@@ -121,28 +211,71 @@ pub fn bind_network(config: &Grpc) -> Result<NetworkListener, ListenError> {
         })?
         .with_nodelay(Some(true));
 
-    Ok(NetworkListener { incoming, server })
+    Ok((
+        NetworkListener {
+            incoming,
+            tls: receiver,
+        },
+        TlsReloader { files, tls: sender },
+    ))
 }
 
 /// Serves `service` to callers that present a certificate signed by the CA, until the transport
 /// fails.
 ///
+/// Each connection's TLS handshake runs in its own task, so a slow client doesn't delay the
+/// others. The handshake uses the TLS settings that are current when the connection arrives.
+///
 /// # Errors
 ///
 /// Returns the transport's error.
 pub async fn serve_network(
-    mut listener: NetworkListener,
+    listener: NetworkListener,
     service: UpsService,
 ) -> Result<(), tonic::transport::Error> {
-    listener
-        .server
+    let NetworkListener { mut incoming, tls } = listener;
+    let (secured, connections) = mpsc::channel(1);
+    tokio::spawn(async move {
+        while let Some(connection) = incoming.next().await {
+            // The server below closes the receiver when it stops. This task then stops accepting
+            // connections.
+            if secured.is_closed() {
+                return;
+            }
+            let tcp = match connection {
+                Ok(tcp) => tcp,
+                Err(error) => {
+                    warn!(%error, "can't accept a connection");
+                    continue;
+                }
+            };
+            let acceptor = TlsAcceptor::from(tls.borrow().clone());
+            let secured = secured.clone();
+            tokio::spawn(async move {
+                match timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await {
+                    Ok(Ok(stream)) => {
+                        // Sending fails only after the server stops.
+                        let _ = secured.send(Ok::<_, io::Error>(stream)).await;
+                    }
+                    Ok(Err(error)) => debug!(%error, "a client's TLS handshake failed"),
+                    Err(_) => debug!("a client's TLS handshake timed out"),
+                }
+            });
+        }
+    });
+
+    Server::builder()
+        .http2_keepalive_interval(Some(KEEPALIVE_INTERVAL))
+        .http2_keepalive_timeout(Some(KEEPALIVE_TIMEOUT))
         .add_service(UpsServer::new(service))
-        .serve_with_incoming(listener.incoming)
+        .serve_with_incoming(ReceiverStream::new(connections))
         .await
 }
 
 #[cfg(test)]
 mod tests {
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+
     use super::*;
     use crate::grpc::permissions::PermissionMap;
 
@@ -185,6 +318,38 @@ mod tests {
 
         let result = bind_network(&config);
 
-        assert!(matches!(result, Err(ListenError::Tls(_))));
+        assert!(matches!(result, Err(ListenError::InvalidPem { .. })));
+    }
+
+    #[tokio::test]
+    async fn a_failed_reload_leaves_the_earlier_tls_settings_in_use() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = |name: &str| directory.path().join(name);
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca = CertificateParams::new([]).unwrap();
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        fs::write(path("ca.crt"), ca.self_signed(&ca_key).unwrap().pem()).unwrap();
+        let key = KeyPair::generate().unwrap();
+        let certificate = CertificateParams::new(["localhost".to_owned()])
+            .unwrap()
+            .signed_by(&key, &Issuer::new(ca, ca_key))
+            .unwrap();
+        fs::write(path("server.crt"), certificate.pem()).unwrap();
+        fs::write(path("server.key"), key.serialize_pem()).unwrap();
+        let config = Grpc {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            cert: path("server.crt"),
+            key: path("server.key"),
+            ca: path("ca.crt"),
+            clients: PermissionMap::default(),
+        };
+        let (listener, reloader) = bind_network(&config).unwrap();
+        let before = listener.tls.borrow().clone();
+
+        fs::write(path("server.crt"), "not PEM").unwrap();
+        let result = reloader.reload();
+
+        assert!(matches!(result, Err(ListenError::InvalidPem { .. })));
+        assert!(Arc::ptr_eq(&before, &listener.tls.borrow()));
     }
 }

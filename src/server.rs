@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use std::{fs, io};
 
 use thiserror::Error;
+use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::{mpsc, watch};
 use tracing::{error, info, warn};
 
@@ -14,7 +15,7 @@ use crate::driver::hid::quirk::Quirk;
 use crate::driver::hid::{self, quirk};
 use crate::driver::sim::{Scenario, SimDriver};
 use crate::driver::thread::{self, Handle};
-use crate::grpc::listen;
+use crate::grpc::listen::{self, TlsReloader};
 use crate::grpc::service::{Channels, ClientEvent, UpsService};
 use crate::model::UpsState;
 use crate::mqtt;
@@ -52,6 +53,8 @@ pub enum ServerError {
     SocketInUse { path: PathBuf },
     #[error("can't start the network listener")]
     Listen(#[from] listen::ListenError),
+    #[error("can't listen for SIGHUP")]
+    Signal(#[source] io::Error),
     #[error("can't start the MQTT task")]
     Mqtt(#[from] mqtt::task::MqttError),
     #[error("can't start the driver thread")]
@@ -105,9 +108,7 @@ pub async fn run(
         start_mqtt(mqtt, &config.ups_key, &config.ups.name, &channels)?;
     }
     let service = UpsService::new(channels);
-    if let Some(grpc) = &config.grpc {
-        start_network_listener(grpc, &service)?;
-    }
+    start_network(config.grpc.as_ref(), &service)?;
     if let Some(path) = &options.socket {
         start_local_socket(path, service)?;
     }
@@ -204,9 +205,24 @@ fn start_mqtt(
     Ok(())
 }
 
-/// Binds the address in `grpc` and serves `service` on it over mTLS.
-fn start_network_listener(grpc: &Grpc, service: &UpsService) -> Result<(), ServerError> {
-    let listener = listen::bind_network(grpc)?;
+/// Starts the network listener if the config has a `[grpc]` table, and starts the task that
+/// handles SIGHUP.
+fn start_network(grpc: Option<&Grpc>, service: &UpsService) -> Result<(), ServerError> {
+    // `signal` installs the handler before the listener accepts connections, so a SIGHUP can't
+    // terminate a server that has connected clients.
+    let hangups = signal(SignalKind::hangup()).map_err(ServerError::Signal)?;
+    let reloader = grpc
+        .map(|grpc| start_network_listener(grpc, service))
+        .transpose()?;
+    tokio::spawn(reload_on_hangup(hangups, reloader));
+
+    Ok(())
+}
+
+/// Binds the address in `grpc` and serves `service` on it over mTLS. Returns the handle that
+/// reloads the listener's TLS files.
+fn start_network_listener(grpc: &Grpc, service: &UpsService) -> Result<TlsReloader, ServerError> {
+    let (listener, reloader) = listen::bind_network(grpc)?;
     let service = service.for_network(grpc.clients.clone());
     info!(address = %grpc.listen, "serving clients over mTLS");
     tokio::spawn(async move {
@@ -215,7 +231,29 @@ fn start_network_listener(grpc: &Grpc, service: &UpsService) -> Result<(), Serve
         }
     });
 
-    Ok(())
+    Ok(reloader)
+}
+
+/// Reloads the network listener's TLS files each time the process receives SIGHUP.
+///
+/// The task also runs without a network listener, because an unhandled SIGHUP terminates the
+/// process.
+async fn reload_on_hangup(mut hangups: Signal, reloader: Option<TlsReloader>) {
+    while hangups.recv().await.is_some() {
+        let Some(reloader) = &reloader else {
+            info!(
+                "received SIGHUP, but the config has no `[grpc]` table, so there are no TLS files to reload"
+            );
+            continue;
+        };
+        match reloader.reload() {
+            Ok(()) => info!("reloaded the gRPC TLS files"),
+            Err(error) => error!(
+                error = &error as &dyn std::error::Error,
+                "can't reload the gRPC TLS files, so new connections use the TLS settings from the last successful read"
+            ),
+        }
+    }
 }
 
 /// Returns the trigger to publish with `state`: the one that started the shutdown, for as long

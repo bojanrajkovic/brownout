@@ -596,7 +596,7 @@ is also passed.
 
 ## MQTT and Home Assistant
 
-brownout uses `rumqttc` to publish UPS state to any MQTT 3.1.1 broker. It uses only features every
+brownout uses `rumqttc-v4-next` to publish UPS state to any MQTT 3.1.1 broker. It uses only features every
 broker has: retained messages, a last-will message, and password or client-certificate auth.
 
 ```toml

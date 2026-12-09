@@ -1,18 +1,24 @@
 //! Publishes a simulated UPS's state to a real MQTT broker.
 //!
 //! These tests need a broker that accepts anonymous clients. Set `MQTT_TEST_BROKER` to its URL,
-//! such as `mqtt://127.0.0.1:1883`, and run them with `cargo test --test mqtt -- --ignored`.
+//! such as `mqtt://127.0.0.1:1883`, and run them with `cargo test --test mqtt -- --ignored`. With
+//! an `mqtts://` URL, the broker's certificate must chain to one of the system's root certificates.
 
 #[path = "common/host.rs"]
 mod host;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use brownout::config::ServerConfig;
 use brownout::mqtt::BrokerUrl;
 use brownout::server::{self, Options};
 use host::RecordingHost;
-use rumqttc::{AsyncClient, Event, EventLoop, MqttOptions, Packet, QoS};
+use rumqttc::{
+    AsyncClient, Event, EventLoop, MqttOptions, Packet, PublishOptions, QoS, TlsConfiguration,
+    Transport,
+};
+use rustls::{ClientConfig, RootCertStore};
 use serde_json::Value;
 
 /// Starts a server that publishes the on-mains scenario under topics that only this test uses,
@@ -55,8 +61,16 @@ fn start_server(test: &str) -> (BrokerUrl, String, String) {
 /// Connects a second client to the broker and subscribes it to every topic under `prefix`.
 async fn subscribe(url: &BrokerUrl, test: &str, prefix: &str) -> (AsyncClient, EventLoop) {
     let id = format!("brownout-test-{}-{test}", std::process::id());
-    let options = MqttOptions::new(id, url.host.clone(), url.port);
-    let (client, event_loop) = AsyncClient::new(options, 16);
+    let mut options = MqttOptions::new(id, (url.host.clone(), url.port));
+    if url.tls {
+        let mut roots = RootCertStore::empty();
+        roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+        let config = ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        options.set_transport(Transport::Tls(TlsConfiguration::Rustls(Arc::new(config))));
+    }
+    let (client, event_loop) = AsyncClient::builder(options).capacity(16).build();
     client
         .subscribe(format!("{prefix}/#"), QoS::AtLeastOnce)
         .await
@@ -74,7 +88,8 @@ async fn next_matching<T>(
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if let Event::Incoming(Packet::Publish(message)) = event_loop.poll().await.unwrap()
-                && let Some(value) = wanted(&message.topic, &message.payload)
+                && let Some(value) =
+                    wanted(str::from_utf8(&message.topic).unwrap(), &message.payload)
             {
                 return value;
             }
@@ -131,9 +146,8 @@ async fn a_command_message_reaches_the_ups() {
     client
         .publish(
             format!("{prefix}/rack/command"),
-            QoS::AtLeastOnce,
-            false,
             "beeper_off",
+            PublishOptions::at_least_once(),
         )
         .await
         .unwrap();

@@ -9,7 +9,8 @@ use std::{fs, io};
 
 use backon::{BackoffBuilder, ExponentialBuilder};
 use rumqttc::{
-    AsyncClient, Event, EventLoop, LastWill, MqttOptions, Packet, QoS, TlsConfiguration, Transport,
+    AsyncClient, Event, EventLoop, LastWill, MqttOptions, Packet, PublishOptions, QoS,
+    TlsConfiguration, Transport,
 };
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -28,7 +29,7 @@ use crate::telemetry;
 
 /// How often the client pings an idle broker. The broker publishes the last-will message after one
 /// and a half times this long without a packet from the client.
-const KEEP_ALIVE: Duration = Duration::from_secs(30);
+const KEEP_ALIVE_SECONDS: u16 = 30;
 /// How many outgoing messages the client queues while it waits for the connection.
 const QUEUE_CAPACITY: usize = 64;
 /// The wait before the first attempt to reconnect.
@@ -68,7 +69,9 @@ pub struct Channels {
 pub fn start(config: &Mqtt, key: &UpsKey, name: &str, channels: Channels) -> Result<(), MqttError> {
     let topics = Topics::new(config, key);
     let options = options(config, key, &topics)?;
-    let (client, event_loop) = AsyncClient::new(options, QUEUE_CAPACITY);
+    let (client, event_loop) = AsyncClient::builder(options)
+        .capacity(QUEUE_CAPACITY)
+        .build();
     let policy = channels.policy.borrow().0;
     let session = Session::new(topics, key.clone(), name.to_owned(), policy);
     let (events, broker) = mpsc::channel(QUEUE_CAPACITY);
@@ -91,10 +94,9 @@ fn read(path: &Path) -> Result<Vec<u8>, MqttError> {
 fn options(config: &Mqtt, key: &UpsKey, topics: &Topics) -> Result<MqttOptions, MqttError> {
     let mut options = MqttOptions::new(
         format!("brownout-{key}"),
-        config.url.host.clone(),
-        config.url.port,
+        (config.url.host.clone(), config.url.port),
     );
-    options.set_keep_alive(KEEP_ALIVE);
+    options.set_keep_alive(KEEP_ALIVE_SECONDS);
     options.set_last_will(LastWill::new(
         topics.availability.clone(),
         OFFLINE,
@@ -198,7 +200,9 @@ async fn connect(mut event_loop: EventLoop, events: mpsc::Sender<BrokerEvent>) {
                 BrokerEvent::Connected
             }
             Ok(Event::Incoming(Packet::Publish(message))) => BrokerEvent::Message {
-                topic: message.topic,
+                // Invalid UTF-8 bytes in a topic become U+FFFD, so the topic differs from every
+                // command topic and the session ignores it.
+                topic: String::from_utf8_lossy(&message.topic).into_owned(),
                 payload: message.payload.to_vec(),
             },
             Ok(_) => continue,
@@ -263,7 +267,7 @@ async fn run(
             let queued = match output {
                 Output::Subscribe(topic) => client.try_subscribe(topic, QoS::AtLeastOnce),
                 Output::Publish { topic, payload } => {
-                    client.try_publish(topic, QoS::AtLeastOnce, true, payload)
+                    client.try_publish(topic, payload, PublishOptions::at_least_once().retained())
                 }
                 Output::Command(command) => {
                     send(&channels.commands, command);
@@ -339,12 +343,15 @@ mod tests {
         let options = options(&config, &testing::key(), &testing::topics()).unwrap();
 
         assert_eq!(
-            options.credentials(),
-            Some(rumqttc::Login::new("brownout", "hunter2"))
+            options.auth(),
+            &rumqttc::ConnectAuth::UsernamePassword {
+                username: "brownout".to_owned(),
+                password: "hunter2".into(),
+            }
         );
         assert_eq!(
-            options.broker_address(),
-            ("broker.example".to_owned(), 1883)
+            options.broker().tcp_address(),
+            Some(("broker.example", 1883))
         );
     }
 

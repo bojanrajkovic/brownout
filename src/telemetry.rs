@@ -16,6 +16,8 @@ use tokio::sync::watch;
 use tonic::transport::ClientTlsConfig;
 use tracing::level_filters::LevelFilter;
 use tracing::warn;
+use tracing_subscriber::Layer;
+use tracing_subscriber::filter::filter_fn;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
@@ -30,12 +32,23 @@ static PROVIDER: OnceLock<SdkMeterProvider> = OnceLock::new();
 
 /// Starts logging. If systemd connected stderr to journald, brownout sends structured logs to
 /// journald. Otherwise it prints text to stderr.
+///
+/// For some events, such as a failed export, the OpenTelemetry SDK logs fields without a message.
+/// journald would store those events with an empty message, and `journalctl` would print each
+/// one as an empty line. Under journald, brownout prints the SDK's events to stderr as text
+/// instead, with their fields.
 pub fn init_logging() {
     if stderr_is_journald()
         && let Ok(journald) = tracing_journald::layer()
     {
+        let sdk_events = tracing_subscriber::fmt::layer()
+            .with_writer(std::io::stderr)
+            .with_ansi(false)
+            .without_time()
+            .with_filter(filter_fn(|metadata| is_sdk_target(metadata.target())));
         tracing_subscriber::registry()
-            .with(journald)
+            .with(journald.with_filter(filter_fn(|metadata| !is_sdk_target(metadata.target()))))
+            .with(sdk_events)
             .with(LevelFilter::INFO)
             .init();
     } else {
@@ -43,6 +56,12 @@ pub fn init_logging() {
             .with_writer(std::io::stderr)
             .init();
     }
+}
+
+/// Returns whether `target` is the name of an OpenTelemetry crate. Each of those crates logs its
+/// events with the crate's name as the target.
+fn is_sdk_target(target: &str) -> bool {
+    target.starts_with("opentelemetry")
 }
 
 /// Returns whether stderr is the stream that systemd connected to journald.

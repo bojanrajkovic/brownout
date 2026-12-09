@@ -706,8 +706,8 @@ failure, up to a minute. When it reconnects, it publishes the latest reading.
   `OTEL_EXPORTER_OTLP_*` environment variables, so the TOML file has no telemetry section. It
   exports only when `OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` is set,
   because a host without a collector would otherwise log a failed export every minute. For an
-  `https://` endpoint, brownout trusts the certificate authorities in the host's certificate store. If a
-  variable is invalid, brownout logs a warning and runs without metrics. A dry run skips the
+  `https://` endpoint, brownout trusts the certificate authorities in the host's certificate
+  store. If a variable is invalid, brownout logs a warning and runs without metrics. A dry run skips the
   export, because a collector would record a simulated outage as a real one. Just before brownout
   powers its host off, it sends the latest metrics without waiting for the collector.
   Every UPS gauge has a `ups` attribute set to the UPS's config key.
@@ -732,7 +732,10 @@ failure, up to a minute. When it reconnects, it publishes the latest reading.
 - **Logs** go to journald through `tracing-journald`, with fields such as the UPS identity and the
   error. brownout uses journald only when systemd connected its stderr to journald; otherwise it
   prints plain text to stderr. To check, it compares `JOURNAL_STREAM` with stderr's device and
-  inode numbers. During a shutdown, an OTLP collector powered by the same UPS may already
+  inode numbers. The OpenTelemetry SDK logs some events, such as a failed export, with fields and
+  without a message. If brownout sent them to journald, `journalctl` would print each one as an
+  empty line, so under journald brownout prints the SDK's events to stderr as text, with their
+  fields. During a shutdown, an OTLP collector powered by the same UPS may already
   be down, so journald has the only full record.
 
 ## Packaging

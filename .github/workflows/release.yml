@@ -4,34 +4,54 @@ on:
   push:
     tags: ["v*"]
 
-permissions:
-  contents: write
+# Each job requests the permissions that it needs.
+permissions: {}
+
+# A second run for the same tag waits for the first to finish, because two runs at once would
+# upload the same packages twice.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   GH_TOKEN: ${{ github.token }}
 
 jobs:
   draft:
+    name: Create the draft release
     runs-on: ubuntu-26.04
+    permissions:
+      contents: write # creates the release
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - name: Check that the tag matches the version in Cargo.toml
         run: grep --quiet "^version = \"${GITHUB_REF_NAME#v}\"$" Cargo.toml
       # The publish job publishes this draft after the package jobs attach their packages.
       - run: gh release create "$GITHUB_REF_NAME" --draft --generate-notes
 
   package:
+    name: Build the packages
     needs: draft
     strategy:
       matrix:
-        # Builds on the oldest Ubuntu runners, so that the binary runs on hosts with an older glibc.
+        # The job builds on the oldest Ubuntu runners, so that the binary runs on hosts with an
+        # older glibc.
         runner: [ubuntu-22.04, ubuntu-22.04-arm]
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: write # uploads the packages to the release
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: jdx/mise-action@v5
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - uses: taiki-e/install-action@v2
+        with:
+          persist-credentials: false
+      # The release build runs without a cache, so that a cache written by another workflow run
+      # can't change the packages.
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+        with:
+          cache: false
+      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: cargo-deb,cargo-generate-rpm
       - run: cargo build --release --locked
@@ -40,7 +60,10 @@ jobs:
       - run: gh release upload "$GITHUB_REF_NAME" target/debian/*.deb target/generate-rpm/*.rpm
 
   publish:
+    name: Publish the release
     needs: package
     runs-on: ubuntu-26.04
+    permissions:
+      contents: write # publishes the draft release
     steps:
       - run: gh release edit "$GITHUB_REF_NAME" --draft=false --repo "$GITHUB_REPOSITORY"

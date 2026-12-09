@@ -74,6 +74,14 @@ jobs:
     needs: package
     runs-on: ubuntu-26.04
     permissions:
-      contents: write # publishes the draft release
+      contents: write # uploads the checksum file and publishes the draft release
+    env:
+      GH_REPO: ${{ github.repository }}
     steps:
-      - run: gh release edit "$GITHUB_REF_NAME" --draft=false --repo "$GITHUB_REPOSITORY"
+      # SHA256SUMS lists the SHA-256 of each package, in the format `sha256sum --check` reads.
+      - name: Upload the checksum file
+        run: |
+          gh release download "$GITHUB_REF_NAME" --pattern '*.deb' --pattern '*.rpm'
+          sha256sum -- *.deb *.rpm > SHA256SUMS
+          gh release upload "$GITHUB_REF_NAME" SHA256SUMS
+      - run: gh release edit "$GITHUB_REF_NAME" --draft=false

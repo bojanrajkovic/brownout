@@ -6,11 +6,11 @@ use std::time::Duration;
 
 use backon::{BackoffBuilder, ExponentialBuilder};
 use thiserror::Error;
-use tokio::signal::unix::{SignalKind, signal};
+use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::time::{Instant, sleep_until, timeout_at};
 use tonic::transport::Endpoint;
 use tonic::{Code, Status, Streaming};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::config::ClientConfig;
 use crate::grpc::client::{ClientTls, ReadTlsError, network_endpoint};
@@ -120,10 +120,7 @@ pub async fn run(
     options: Options,
     mut host: impl Host,
 ) -> Result<(), ClientError> {
-    // The client reads its TLS files before each attempt to connect, so it doesn't reload them on
-    // SIGHUP. It still installs a SIGHUP handler, because an unhandled SIGHUP terminates the
-    // process.
-    let _hangups = signal(SignalKind::hangup()).map_err(ClientError::Signal)?;
+    let mut hangups = signal(SignalKind::hangup()).map_err(ClientError::Signal)?;
     // `run` returns an error here if the client starts with unreadable or invalid TLS files.
     endpoint(&config)?;
     let mut link = Link::new(config.server_lost_grace);
@@ -154,7 +151,7 @@ pub async fn run(
             Ok(mut stream) => {
                 info!("connected to the server");
 
-                match read(&mut stream, &mut link).await {
+                match watch(&mut stream, &mut link, &mut hangups, &config).await {
                     StreamEnd::Ordered => {
                         info!("the server ordered a shutdown");
                         // `stream` stays open here, so the client disconnects from the server
@@ -233,8 +230,57 @@ async fn open(config: &ClientConfig) -> Result<Streaming<WatchEvent>, OpenError>
     }
 }
 
+/// Reads events from `stream` until the server orders a shutdown or the stream ends.
+///
+/// On SIGHUP, `watch` reads the TLS files from disk again and opens a second connection with
+/// them. If the server accepts the second connection, `watch` replaces `stream` with it.
+/// Otherwise `watch` logs an error and keeps reading from `stream`, so installing a bad
+/// certificate doesn't disconnect the client.
+async fn watch(
+    stream: &mut Streaming<WatchEvent>,
+    link: &mut Link,
+    hangups: &mut Signal,
+    config: &ClientConfig,
+) -> StreamEnd {
+    // The future that opens the second connection, or `None` when no attempt is in progress.
+    let mut replacement = None;
+
+    loop {
+        let replaced = async {
+            match replacement.as_mut() {
+                Some(opening) => opening.await,
+                None => future::pending().await,
+            }
+        };
+
+        tokio::select! {
+            end = read(stream, link) => return end,
+            Some(()) = hangups.recv() => {
+                info!("received SIGHUP, so opening a second connection with the TLS files on disk");
+                replacement = Some(Box::pin(open(config)));
+            }
+            opened = replaced => {
+                replacement = None;
+                match opened {
+                    Ok(opened) => {
+                        info!("connected to the server with the new TLS files");
+                        *stream = opened;
+                    }
+                    Err(OpenError::Denied(error) | OpenError::Unreachable(error)) => error!(
+                        error,
+                        "can't connect with the new TLS files, so the first connection stays in use"
+                    ),
+                }
+            }
+        }
+    }
+}
+
 /// Reads events until the server orders a shutdown or the stream ends, and records each policy
 /// state in `link`.
+///
+/// Dropping this future between events is safe, because `stream` buffers the bytes that it has
+/// already read.
 async fn read(stream: &mut Streaming<WatchEvent>, link: &mut Link) -> StreamEnd {
     loop {
         match stream.message().await {

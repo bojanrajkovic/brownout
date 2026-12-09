@@ -558,9 +558,14 @@ The URL has the form `https://host:port`, and the server's certificate must have
 as a DNS name. `[client]` is the only table in a client's config file. The client exits if a TLS
 file is unreadable or invalid at startup.
 
-The client reads the TLS files each time it connects, so its next connection uses a replaced
-certificate. You don't have to signal the client. If a file is unreadable or invalid when the
-client connects, the client logs a warning and tries again.
+After you replace a client's TLS file, send the client SIGHUP, for example with
+`systemctl reload brownout`. The client opens a second connection with the new files. If the
+server accepts it, the client switches to it and closes the first one. If the server rejects it,
+or a file is unreadable or invalid, the client logs an error and keeps using the first
+connection. So you find out about a bad certificate when you install it.
+
+If you don't send SIGHUP, the client uses the new files the next time it connects, because it
+reads the TLS files before each connection attempt.
 
 The client calls `Watch` with `receive_shutdown_orders` set and powers off when it receives a
 `ShutdownOrder`. When the stream drops, the client reconnects. It waits one second before the
@@ -784,6 +789,8 @@ Integration tests in `tests/` use shared helpers:
   doesn't need to store keys.
 - `tests/reload.rs` replaces a running server's TLS files, sends SIGHUP, and connects with a
   client that trusts only the new CA.
+- `tests/client.rs` replaces a connected client's certificate and sends SIGHUP. The client still
+  receives a shutdown order whether the server accepts or rejects the new certificate.
 - `tests/post_quantum.rs` checks that the server accepts a gRPC client that supports only
   `X25519MLKEM768`, and that the gRPC client offers that group first to a server that prefers
   X25519.

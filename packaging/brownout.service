@@ -7,7 +7,7 @@ After=network.target
 
 [Service]
 ExecStart=/usr/bin/brownout run
-# On SIGHUP, the server reads the gRPC TLS files again.
+# On SIGHUP, the server reads its TLS files again, and the client reconnects with its TLS files.
 ExecReload=/bin/kill -HUP $MAINPID
 User=brownout
 Group=brownout

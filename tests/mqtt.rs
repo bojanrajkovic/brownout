@@ -21,15 +21,26 @@ use rumqttc::{
 use rustls::{ClientConfig, RootCertStore};
 use serde_json::Value;
 
+/// Returns the config key of the UPS on the server that `test` starts.
+fn ups_key(test: &str) -> String {
+    format!("{test}_{}", std::process::id())
+}
+
 /// Starts a server that publishes the on-mains scenario under topics that only this test uses,
 /// and returns the URL of the broker and the two topic prefixes.
+///
+/// The server derives its MQTT client ID from the UPS's config key, and a broker disconnects a
+/// client when another client connects with the same ID. `ups_key` gives each test a different
+/// key, so a test's server doesn't disconnect another test's server or a real brownout server on
+/// the same broker.
 fn start_server(test: &str) -> (BrokerUrl, String, String) {
     let url = std::env::var("MQTT_TEST_BROKER").expect("set MQTT_TEST_BROKER to a broker's URL");
+    let key = ups_key(test);
     let topic_prefix = format!("brownout-test/{}/{test}", std::process::id());
     let discovery_prefix = format!("{topic_prefix}/discovery");
     let config: ServerConfig = format!(
         r#"
-        [ups.rack]
+        [ups.{key}]
         name = "Rack UPS"
         driver = "sim"
         scenario = "{}/tests/scenarios/on-mains.toml"
@@ -104,6 +115,7 @@ async fn next_matching<T>(
 async fn the_server_publishes_availability_discovery_and_state() {
     let (url, prefix, discovery_prefix) = start_server("publishes");
     let (_client, mut event_loop) = subscribe(&url, "publishes", &prefix).await;
+    let key = ups_key("publishes");
     let mut available = false;
     let mut discovered = false;
     let mut state: Option<Value> = None;
@@ -111,13 +123,13 @@ async fn the_server_publishes_availability_discovery_and_state() {
     // The messages are retained, so the subscriber receives each one whenever it connects, in
     // an order that the broker chooses.
     let state = next_matching(&mut event_loop, |topic, payload| {
-        if topic == format!("{prefix}/rack/availability") {
+        if topic == format!("{prefix}/{key}/availability") {
             available = payload == b"online";
-        } else if topic == format!("{discovery_prefix}/device/brownout_rack/config") {
+        } else if topic == format!("{discovery_prefix}/device/brownout_{key}/config") {
             let message: Value = serde_json::from_slice(payload).unwrap();
             discovered =
-                message["components"]["status"]["state_topic"] == format!("{prefix}/rack/state");
-        } else if topic == format!("{prefix}/rack/state") {
+                message["components"]["status"]["state_topic"] == format!("{prefix}/{key}/state");
+        } else if topic == format!("{prefix}/{key}/state") {
             state = Some(serde_json::from_slice(payload).unwrap());
         }
 
@@ -135,7 +147,8 @@ async fn the_server_publishes_availability_discovery_and_state() {
 async fn a_command_message_reaches_the_ups() {
     let (url, prefix, _) = start_server("command");
     let (client, mut event_loop) = subscribe(&url, "command", &prefix).await;
-    let state_topic = format!("{prefix}/rack/state");
+    let key = ups_key("command");
+    let state_topic = format!("{prefix}/{key}/state");
     // The server subscribes to the command topic before it publishes the state, so the test waits
     // for the state before it sends a command.
     next_matching(&mut event_loop, |topic, _| {
@@ -145,7 +158,7 @@ async fn a_command_message_reaches_the_ups() {
 
     client
         .publish(
-            format!("{prefix}/rack/command"),
+            format!("{prefix}/{key}/command"),
             "beeper_off",
             PublishOptions::at_least_once(),
         )

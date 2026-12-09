@@ -99,7 +99,9 @@ impl Session {
                 // The broker may have lost its retained messages.
                 self.forget_published();
                 outputs.push(Output::Subscribe(self.topics.command.clone()));
-                outputs.push(Output::Subscribe(self.topics.home_assistant_status.clone()));
+                if let Some(discovery) = &self.topics.discovery {
+                    outputs.push(Output::Subscribe(discovery.home_assistant_status.clone()));
+                }
             }
             Input::Disconnected => self.connected = false,
             Input::Reading(reading) => self.reading = Some(*reading),
@@ -114,7 +116,10 @@ impl Session {
                             "ignoring an unknown command from MQTT"
                         );
                     }
-                } else if topic == self.topics.home_assistant_status && payload == b"online" {
+                } else if let Some(discovery) = &self.topics.discovery
+                    && topic == discovery.home_assistant_status
+                    && payload == b"online"
+                {
                     // Home Assistant restarted and may have lost the device.
                     self.discovery = None;
                 }
@@ -148,15 +153,18 @@ impl Session {
         let Some(snapshot) = reading.snapshot() else {
             return;
         };
-        // The message changes when the UPS starts to report a value, such as the self-test
-        // result after its first test.
-        let message = discovery::message(&self.topics, &self.key, &self.name, snapshot).to_string();
-        if self.discovery.as_ref() != Some(&message) {
-            self.discovery = Some(message.clone());
-            outputs.push(Output::Publish {
-                topic: self.topics.discovery.clone(),
-                payload: message,
-            });
+        if let Some(topics) = &self.topics.discovery {
+            // The message changes when the UPS starts to report a value, such as the self-test
+            // result after its first test.
+            let message =
+                discovery::message(&self.topics, &self.key, &self.name, snapshot).to_string();
+            if self.discovery.as_ref() != Some(&message) {
+                self.discovery = Some(message.clone());
+                outputs.push(Output::Publish {
+                    topic: topics.config.clone(),
+                    payload: message,
+                });
+            }
         }
 
         let state = StateMessage::new(&snapshot.state, self.policy);
@@ -231,6 +239,29 @@ mod tests {
         session.handle(Input::Connected, start);
         session.handle(live(), start);
         session
+    }
+
+    #[test]
+    fn a_session_without_discovery_publishes_only_availability_and_state() {
+        let start = Instant::now();
+        let topics = Topics {
+            discovery: None,
+            ..testing::topics()
+        };
+        let mut session =
+            Session::new(topics, testing::key(), "Rack UPS".to_owned(), State::Online);
+        session.handle(live(), start);
+
+        let outputs = session.handle(Input::Connected, start);
+
+        assert_eq!(
+            outputs[0],
+            Output::Subscribe("brownout/rack/command".to_owned())
+        );
+        assert_eq!(
+            published(&outputs),
+            ["brownout/rack/availability", "brownout/rack/state"]
+        );
     }
 
     #[test]

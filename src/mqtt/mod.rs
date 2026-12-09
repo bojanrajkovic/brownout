@@ -85,8 +85,15 @@ pub struct Topics {
     pub availability: String,
     /// Where brownout receives commands for the UPS.
     pub command: String,
-    /// The retained discovery message for Home Assistant.
-    pub discovery: String,
+    /// The Home Assistant discovery topics, or `None` if discovery is off.
+    pub discovery: Option<DiscoveryTopics>,
+}
+
+/// The topics that brownout uses for Home Assistant discovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveryTopics {
+    /// Where brownout publishes the retained discovery message.
+    pub config: String,
     /// Where Home Assistant announces `online` when it starts.
     pub home_assistant_status: String,
 }
@@ -104,8 +111,10 @@ impl Topics {
             state: format!("{topic_prefix}/{ups}/state"),
             availability: format!("{topic_prefix}/{ups}/availability"),
             command: format!("{topic_prefix}/{ups}/command"),
-            discovery: format!("{discovery_prefix}/device/brownout_{ups}/config"),
-            home_assistant_status: format!("{discovery_prefix}/status"),
+            discovery: discovery_prefix.as_ref().map(|prefix| DiscoveryTopics {
+                config: format!("{prefix}/device/brownout_{ups}/config"),
+                home_assistant_status: format!("{prefix}/status"),
+            }),
         }
     }
 }
@@ -120,7 +129,7 @@ pub const OFFLINE: &str = "offline";
 pub(crate) mod testing {
     use std::time::{Duration, SystemTime};
 
-    use super::Topics;
+    use super::{DiscoveryTopics, Topics};
     use crate::config::UpsKey;
     use crate::model::{
         Alarms, ChargeState, DeviceIdentity, Load, Percent, PowerSource, RealPower, SelfTestResult,
@@ -136,8 +145,10 @@ pub(crate) mod testing {
             state: "brownout/rack/state".to_owned(),
             availability: "brownout/rack/availability".to_owned(),
             command: "brownout/rack/command".to_owned(),
-            discovery: "homeassistant/device/brownout_rack/config".to_owned(),
-            home_assistant_status: "homeassistant/status".to_owned(),
+            discovery: Some(DiscoveryTopics {
+                config: "homeassistant/device/brownout_rack/config".to_owned(),
+                home_assistant_status: "homeassistant/status".to_owned(),
+            }),
         }
     }
 

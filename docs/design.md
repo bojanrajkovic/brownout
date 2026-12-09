@@ -628,6 +628,7 @@ password_file = "/etc/brownout/mqtt-password"
 cert = "/etc/brownout/mqtt.crt"      # optional client certificate; needs `key`
 key = "/etc/brownout/mqtt.key"
 topic_prefix = "brownout"            # default
+discovery = true                     # default; `false` turns off Home Assistant discovery
 discovery_prefix = "homeassistant"   # default
 ```
 
@@ -653,6 +654,15 @@ invalid. A dry
 run skips MQTT, because a simulated outage would appear in Home Assistant as a real one.
 
 ### Home Assistant discovery
+
+With `discovery = false`, brownout still publishes state and availability and accepts commands.
+It skips the discovery message, so Home Assistant doesn't create a device. `discovery_prefix` is
+invalid with `discovery = false`.
+
+A discovery message that brownout published before you turned discovery off stays on the broker,
+because the message is retained.
+To remove the device from Home Assistant, publish an empty retained message to the discovery
+topic.
 
 brownout publishes one retained discovery message on
 `<discovery_prefix>/device/brownout_<ups>/config`. The message uses Home Assistant's device

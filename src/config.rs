@@ -128,6 +128,8 @@ pub enum Invalid {
     HalfClientCertificate,
     #[error("`{0}` in `[mqtt]` must be a topic without `#`, `+`, or a `/` at either end")]
     TopicPrefix(&'static str),
+    #[error("`discovery_prefix` in `[mqtt]` must be unset when `discovery` is `false`")]
+    DiscoveryPrefixWithoutDiscovery,
 }
 
 #[derive(Deserialize)]
@@ -361,7 +363,8 @@ pub struct Mqtt {
     /// The certificate and key that brownout presents to the broker.
     pub client_certificate: Option<ClientCertificate>,
     pub topic_prefix: String,
-    pub discovery_prefix: String,
+    /// The prefix of Home Assistant's discovery topics, or `None` if `discovery` is `false`.
+    pub discovery_prefix: Option<String>,
 }
 
 /// The username and password that brownout sends to the broker.
@@ -390,17 +393,20 @@ struct RawMqtt {
     key: Option<PathBuf>,
     #[serde(default = "default_topic_prefix")]
     topic_prefix: String,
-    #[serde(default = "default_discovery_prefix")]
-    discovery_prefix: String,
+    #[serde(default = "default_discovery")]
+    discovery: bool,
+    discovery_prefix: Option<String>,
 }
 
 fn default_topic_prefix() -> String {
     "brownout".to_owned()
 }
 
-fn default_discovery_prefix() -> String {
-    "homeassistant".to_owned()
+fn default_discovery() -> bool {
+    true
 }
+
+const DEFAULT_DISCOVERY_PREFIX: &str = "homeassistant";
 
 impl TryFrom<RawMqtt> for Mqtt {
     type Error = Invalid;
@@ -426,12 +432,20 @@ impl TryFrom<RawMqtt> for Mqtt {
             (None, None) => None,
             _ => return Err(Invalid::HalfClientCertificate),
         };
+        let discovery_prefix = match (raw.discovery, raw.discovery_prefix) {
+            (true, prefix) => Some(prefix.unwrap_or_else(|| DEFAULT_DISCOVERY_PREFIX.to_owned())),
+            (false, None) => None,
+            (false, Some(_)) => return Err(Invalid::DiscoveryPrefixWithoutDiscovery),
+        };
         // brownout builds topics from the prefixes. A broker rejects a topic that has a wildcard or
         // an empty level, so a prefix with either is invalid.
-        for (key, prefix) in [
-            ("topic_prefix", &raw.topic_prefix),
-            ("discovery_prefix", &raw.discovery_prefix),
-        ] {
+        let prefixes = [
+            Some(("topic_prefix", &raw.topic_prefix)),
+            discovery_prefix
+                .as_ref()
+                .map(|prefix| ("discovery_prefix", prefix)),
+        ];
+        for (key, prefix) in prefixes.into_iter().flatten() {
             let valid = !prefix.is_empty()
                 && !prefix.contains(['#', '+'])
                 && !prefix.starts_with('/')
@@ -447,7 +461,7 @@ impl TryFrom<RawMqtt> for Mqtt {
             login,
             client_certificate,
             topic_prefix: raw.topic_prefix,
-            discovery_prefix: raw.discovery_prefix,
+            discovery_prefix,
         })
     }
 }
@@ -876,8 +890,34 @@ mod tests {
 
         assert_eq!(mqtt.url.to_string(), "mqtts://broker.example:8883");
         assert_eq!(mqtt.topic_prefix, "brownout");
-        assert_eq!(mqtt.discovery_prefix, "homeassistant");
+        assert_eq!(mqtt.discovery_prefix.as_deref(), Some("homeassistant"));
         assert_eq!(mqtt.login, None);
+    }
+
+    #[test]
+    fn an_mqtt_table_with_discovery_off_has_no_discovery_prefix() {
+        let mqtt = parse(&[UPS, SHUTDOWN, MQTT, "discovery = false"])
+            .unwrap()
+            .mqtt
+            .unwrap();
+
+        assert_eq!(mqtt.discovery_prefix, None);
+    }
+
+    #[test]
+    fn a_discovery_prefix_is_invalid_when_discovery_is_off() {
+        let message = error(&[
+            UPS,
+            SHUTDOWN,
+            MQTT,
+            "discovery = false\n",
+            r#"discovery_prefix = "ha""#,
+        ]);
+
+        assert_eq!(
+            message,
+            "`discovery_prefix` in `[mqtt]` must be unset when `discovery` is `false`"
+        );
     }
 
     #[test]

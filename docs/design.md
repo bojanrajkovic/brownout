@@ -741,7 +741,16 @@ When you push a tag that starts with `v`, the release workflow builds the packag
 GitHub Actions runners and attaches them to a GitHub release. The workflow fails if the tag
 doesn't match the version in `Cargo.toml`. The release stays a draft until the packages for both
 architectures are attached. The runners use the oldest Ubuntu image, so that the binary runs on
-hosts with an older glibc. The packages install the same files from `packaging/`:
+hosts with an older glibc.
+
+The workflow attests each package. An attestation is a signed record that this repository's
+release workflow built the package from a given commit. To check a package that you downloaded, run
+`gh attestation verify <file> --repo bojanrajkovic/brownout`.
+
+CI audits the workflows with [zizmor](https://docs.zizmor.sh). The audit fails if an action
+isn't pinned to a commit, or if a job has more permissions than it needs.
+
+The packages install the same files from `packaging/`:
 
 | Path | Purpose |
 |---|---|

@@ -32,7 +32,7 @@ jobs:
       - run: gh release create "$GITHUB_REF_NAME" --draft --generate-notes
 
   package:
-    name: Build the packages
+    name: Build and attest the packages
     needs: draft
     strategy:
       matrix:
@@ -42,6 +42,9 @@ jobs:
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: write # uploads the packages to the release
+      id-token: write # requests the certificate that signs the attestation
+      attestations: write # stores the attestation
+      artifact-metadata: write # records where the attested packages are stored
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -57,6 +60,13 @@ jobs:
       - run: cargo build --release --locked
       - run: cargo deb --no-build
       - run: cargo generate-rpm
+      # The attestation records that this workflow built the packages from this commit. Verify a
+      # package with `gh attestation verify <file> --repo <owner>/<repo>`.
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            target/debian/*.deb
+            target/generate-rpm/*.rpm
       - run: gh release upload "$GITHUB_REF_NAME" target/debian/*.deb target/generate-rpm/*.rpm
 
   publish:

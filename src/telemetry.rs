@@ -9,10 +9,11 @@ use std::{env, fs, thread};
 
 use opentelemetry::metrics::{Counter, Meter, UpDownCounter};
 use opentelemetry::{KeyValue, global};
-use opentelemetry_otlp::MetricExporter;
+use opentelemetry_otlp::{MetricExporter, WithTonicConfig};
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::metrics::SdkMeterProvider;
 use tokio::sync::watch;
+use tonic::transport::ClientTlsConfig;
 use tracing::level_filters::LevelFilter;
 use tracing::warn;
 use tracing_subscriber::layer::SubscriberExt;
@@ -80,7 +81,14 @@ pub fn init_metrics() {
         return;
     }
 
-    let exporter = match MetricExporter::builder().with_tonic().build() {
+    // Without this config, the exporter trusts no certificate authority and rejects every HTTPS
+    // endpoint. An `http://` endpoint ignores it.
+    let tls = ClientTlsConfig::new().with_native_roots();
+    let exporter = match MetricExporter::builder()
+        .with_tonic()
+        .with_tls_config(tls)
+        .build()
+    {
         Ok(exporter) => exporter,
         Err(error) => {
             warn!(%error, "can't start the metrics exporter; brownout is running without metrics");

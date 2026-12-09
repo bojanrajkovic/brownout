@@ -705,7 +705,8 @@ failure, up to a minute. When it reconnects, it publishes the latest reading.
 - **Metrics** go out over OTLP/gRPC in server mode. brownout reads the standard
   `OTEL_EXPORTER_OTLP_*` environment variables, so the TOML file has no telemetry section. It
   exports only when `OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` is set,
-  because a host without a collector would otherwise log a failed export every minute. If a
+  because a host without a collector would otherwise log a failed export every minute. For an
+  `https://` endpoint, brownout trusts the certificate authorities in the host's certificate store. If a
   variable is invalid, brownout logs a warning and runs without metrics. A dry run skips the
   export, because a collector would record a simulated outage as a real one. Just before brownout
   powers its host off, it sends the latest metrics without waiting for the collector.

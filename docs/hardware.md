@@ -21,8 +21,11 @@ off.
 ## Goldenmate UPS-1500VA-10BKW01-UG
 
 We returned ours because it can't cut power to its outlets. The UPS ignores the outlet command, so
-its outlets stay on after the hosts shut down. Because the hosts never lose power, they stay off
-when mains returns.
+its outlets stay on after the hosts shut down. If mains returns before the battery runs out, the
+outlets stay on the whole time, and the shut-down hosts stay off until someone presses their power
+buttons. If the battery runs out first, the UPS turns its outlets off but keeps reporting over USB.
+When mains returns, the UPS turns the outlets back on without a button press. Hosts set to power
+on when mains returns then boot.
 
 The UPS also has these faults:
 
@@ -30,6 +33,10 @@ The UPS also has these faults:
 - It reports a runtime of zero for a few seconds when it switches between mains and battery.
   brownout treats that zero as unknown.
 - It reports low battery at about 30% charge.
+- For about 16 seconds after its USB cable is plugged back in, it reports made-up values. It
+  first reports that mains is present, with 50% charge and a battery voltage of 3.60 V. Then it
+  reports that it's on battery, and the reported charge drops 10 points every 2 seconds until it
+  reaches the real charge.
 
 The Goldenmate's product ID and model string are generic, so its built-in quirk can also match
 other UPS models that report the same values.

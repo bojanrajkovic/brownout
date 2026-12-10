@@ -213,14 +213,14 @@ pub struct Item {
 }
 
 impl Item {
-    /// Returns the factor that converts the field's physical value to volts, watts, seconds, or
-    /// percent.
+    /// Returns the base-10 exponent that converts the field's physical value to volts, watts,
+    /// seconds, or percent.
     ///
     /// A HID descriptor expresses a volt or a watt in centimeters, grams, seconds, and amperes.
     /// The HID unit of voltage is cm²·g·s⁻³·A⁻¹, and the HID unit of power is cm²·g·s⁻³. The
     /// SI volt is m²·kg·s⁻³·A⁻¹ and the SI watt is m²·kg·s⁻³, so each is 10⁷ times larger than
     /// its HID unit. A unit exponent of 7 means whole volts or watts.
-    fn unit_factor(&self) -> f64 {
+    fn unit_exponent(&self) -> i32 {
         let exponent = self
             .field
             .unit_exponent
@@ -230,7 +230,7 @@ impl Item {
             _ => 0,
         };
 
-        10f64.powi(exponent - base)
+        exponent - base
     }
 
     /// Returns the logical range and the physical range of the field. When a descriptor omits the
@@ -279,7 +279,7 @@ impl Item {
                 + physical_minimum
         };
 
-        Some(physical * self.unit_factor())
+        Some(times_power_of_ten(physical, self.unit_exponent()))
     }
 
     /// Writes `value`, in the same units that [`Item::read`] returns, into the field's bits of
@@ -290,7 +290,7 @@ impl Item {
         }
         let ((logical_minimum, logical_maximum), (physical_minimum, physical_maximum)) =
             self.ranges();
-        let physical = value / self.unit_factor();
+        let physical = times_power_of_ten(value, -self.unit_exponent());
         let span = physical_maximum - physical_minimum;
         let logical = if self.is_quantity {
             let logical = if span == 0.0 {
@@ -341,6 +341,17 @@ impl Item {
     /// is too short.
     fn fits(&self, report: &[u8]) -> bool {
         self.field.bits.end <= report.len() * 8
+    }
+}
+
+/// Returns `value` × 10^`exponent`. For a negative exponent, the function divides by a power of
+/// ten instead of multiplying by its inverse, because binary floating point can't represent the
+/// inverse exactly: 1320 times 0.01 is 13.200000000000001, but 1320 divided by 100 is 13.2.
+fn times_power_of_ten(value: f64, exponent: i32) -> f64 {
+    if exponent < 0 {
+        value / 10f64.powi(-exponent)
+    } else {
+        value * 10f64.powi(exponent)
     }
 }
 
@@ -852,6 +863,12 @@ mod tests {
         assert_eq!(state.nominal_real_power, Some(Watts::new(900.0).unwrap()));
         assert_eq!(state.self_test_result, Some(SelfTestResult::Passed));
         assert_eq!(state.beeper_enabled, Some(true));
+    }
+
+    #[test]
+    fn a_negative_exponent_scales_without_floating_point_error() {
+        assert_eq!(times_power_of_ten(1320.0, -2), 13.2);
+        assert_eq!(times_power_of_ten(13.2, 2), 1320.0);
     }
 
     #[test]

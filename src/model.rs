@@ -221,6 +221,18 @@ pub struct UpsState {
     pub beeper_enabled: Option<bool>,
 }
 
+/// What a UPS reports and what it can do. The server checks these instead of a reading, because a
+/// UPS that reports its runtime can still omit it from one reading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Capabilities {
+    /// Whether the UPS accepts the outlet command, [`Command::ShutdownReturn`]. When it's
+    /// `false`, the UPS keeps powering the hosts after they shut down, until mains returns or the
+    /// battery runs out.
+    pub can_cut_outlets: bool,
+    /// Whether the UPS reports its runtime on battery.
+    pub reports_runtime: bool,
+}
+
 /// The USB IDs, model, and serial number that identify one physical UPS.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

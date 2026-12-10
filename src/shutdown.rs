@@ -28,6 +28,15 @@ pub struct KillPowerFlag {
     #[serde(with = "humantime_serde")]
     pub outlet_off_after: Duration,
     pub identity: DeviceIdentity,
+    /// Whether the UPS accepts the outlet command once the server has applied the UPS's quirks.
+    /// `kill-power` skips the command when it's `false`. Flags from older servers lack this
+    /// field, so a missing field reads as `true`.
+    #[serde(default = "can_cut_outlets_by_default")]
+    pub can_cut_outlets: bool,
+}
+
+fn can_cut_outlets_by_default() -> bool {
+    true
 }
 
 impl KillPowerFlag {
@@ -262,7 +271,7 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
-    use crate::model::UpsState;
+    use crate::model::{Capabilities, UpsState};
 
     #[test]
     fn the_flag_file_has_the_outlet_delay_and_the_ups_identity() {
@@ -276,13 +285,14 @@ mod tests {
                 model: "CP1500PFCLCD".to_owned(),
                 serial: None,
             },
+            can_cut_outlets: true,
         };
 
         flag.write(&path).unwrap();
 
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
-            "outlet_off_after = \"1m\"\n\n[identity]\nvendor_id = 1892\nproduct_id = 1281\nmodel = \"CP1500PFCLCD\"\n"
+            "outlet_off_after = \"1m\"\ncan_cut_outlets = true\n\n[identity]\nvendor_id = 1892\nproduct_id = 1281\nmodel = \"CP1500PFCLCD\"\n"
         );
         assert!(!path.with_extension("tmp").exists());
     }
@@ -291,7 +301,21 @@ mod tests {
         KillPowerFlag {
             outlet_off_after: Duration::from_mins(1),
             identity: identity("CP1500PFCLCD"),
+            can_cut_outlets: true,
         }
+    }
+
+    #[test]
+    fn a_flag_without_can_cut_outlets_says_the_ups_can_cut_its_outlets() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("killpower");
+        fs::write(
+            &path,
+            "outlet_off_after = \"1m\"\n\n[identity]\nvendor_id = 1892\nproduct_id = 1281\nmodel = \"CP1500PFCLCD\"\n",
+        )
+        .unwrap();
+
+        assert_eq!(KillPowerFlag::read(&path).unwrap(), flag());
     }
 
     fn identity(model: &str) -> DeviceIdentity {
@@ -342,6 +366,13 @@ mod tests {
         fn command(&mut self, command: Command) -> Result<(), DriverError> {
             self.sent.lock().unwrap().push(command);
             Ok(())
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                can_cut_outlets: true,
+                reports_runtime: true,
+            }
         }
     }
 

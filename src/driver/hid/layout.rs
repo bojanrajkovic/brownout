@@ -15,8 +15,8 @@ use thiserror::Error;
 use super::quirk::Fix;
 
 use crate::model::{
-    Alarms, ChargeState, Load, Percent, PowerSource, RealPower, RealPowerSource, SelfTestResult,
-    UpsState, Volts, Watts,
+    Alarms, Capabilities, ChargeState, Load, Percent, PowerSource, RealPower, RealPowerSource,
+    SelfTestResult, UpsState, Volts, Watts,
 };
 
 /// The HID unit code for volts.
@@ -363,6 +363,8 @@ pub struct Layout {
     lengths: BTreeMap<u8, usize>,
     /// The factor that a quirk multiplies each reading by.
     factors: BTreeMap<Key, f64>,
+    /// The values that a quirk turns into a missing reading when they're zero.
+    zero_is_unknown: BTreeSet<Key>,
 }
 
 impl Layout {
@@ -409,10 +411,11 @@ impl Layout {
             items,
             lengths,
             factors: BTreeMap::new(),
+            zero_is_unknown: BTreeSet::new(),
         })
     }
 
-    /// Returns a layout that applies a quirk's `fixes` to the values it reads.
+    /// Returns a layout that applies a quirk's `fixes` to the values it reads and writes.
     #[must_use]
     pub fn with_fixes(mut self, fixes: &[Fix]) -> Self {
         for fix in fixes {
@@ -420,10 +423,36 @@ impl Layout {
                 Fix::Scale { factor, .. } => {
                     self.factors.insert(fix.key(), factor.get());
                 }
+                Fix::ZeroRuntimeIsUnknown => {
+                    self.zero_is_unknown.insert(fix.key());
+                }
+                Fix::NoOutletControl => {
+                    self.items.remove(&Key::DelayBeforeShutdown);
+                    self.items.remove(&Key::DelayBeforeStartup);
+                }
             }
         }
 
         self
+    }
+
+    /// Returns what the UPS can do, based on the reports from one poll. The UPS can cut its
+    /// outlets if the layout has a writable shutdown delay, which the outlet command sets. The
+    /// UPS reports its runtime if `reports` contains the runtime's field, even when a quirk
+    /// treats the value as missing. The check uses a polled report instead of the descriptor,
+    /// because some UPSes describe a report and then never return it.
+    #[must_use]
+    pub fn capabilities(&self, reports: &Reports) -> Capabilities {
+        let reports_runtime = self.items.get(&Key::RunTimeToEmpty).is_some_and(|item| {
+            reports
+                .get(&item.report)
+                .is_some_and(|report| item.read(report).is_some())
+        });
+
+        Capabilities {
+            can_cut_outlets: self.writable_report(Key::DelayBeforeShutdown).is_some(),
+            reports_runtime,
+        }
     }
 
     /// Returns the ID and the length in bytes of each report that a poll reads.
@@ -467,6 +496,9 @@ impl Layout {
         let item = self.items.get(&key)?;
 
         let value = item.read(reports.get(&item.report)?)?;
+        if value == 0.0 && self.zero_is_unknown.contains(&key) {
+            return None;
+        }
 
         Some(match self.factors.get(&key) {
             // Rounding to a millivolt removes the error of the multiplication, so that 13.6 V
@@ -869,6 +901,54 @@ mod tests {
     fn a_negative_exponent_scales_without_floating_point_error() {
         assert_eq!(times_power_of_ten(1320.0, -2), 13.2);
         assert_eq!(times_power_of_ten(13.2, 2), 1320.0);
+    }
+
+    #[test]
+    fn a_zero_runtime_is_missing_only_with_its_fix() {
+        let mut reports = testing::on_mains();
+        reports.insert(testing::RUNTIME, vec![testing::RUNTIME, 0, 0]);
+
+        let without_fix = layout().decode(&reports).unwrap();
+        let with_fix = layout()
+            .with_fixes(&[Fix::ZeroRuntimeIsUnknown])
+            .decode(&reports)
+            .unwrap();
+
+        assert_eq!(without_fix.runtime, Some(Duration::ZERO));
+        assert_eq!(with_fix.runtime, None);
+    }
+
+    #[test]
+    fn a_ups_reports_its_runtime_only_when_a_poll_returns_the_runtime_report() {
+        let mut zero = testing::on_mains();
+        zero.insert(testing::RUNTIME, vec![testing::RUNTIME, 0, 0]);
+        let mut missing = testing::on_mains();
+        missing.remove(&testing::RUNTIME);
+        let fixed = layout().with_fixes(&[Fix::ZeroRuntimeIsUnknown]);
+
+        // A zero that the fix reads as missing still shows that the UPS reports a runtime.
+        assert!(fixed.capabilities(&zero).reports_runtime);
+        assert!(!fixed.capabilities(&missing).reports_runtime);
+    }
+
+    #[test]
+    fn a_nonzero_runtime_is_unchanged_by_its_fix() {
+        let state = layout()
+            .with_fixes(&[Fix::ZeroRuntimeIsUnknown])
+            .decode(&testing::on_mains())
+            .unwrap();
+
+        assert_eq!(state.runtime, Some(Duration::from_mins(25)));
+    }
+
+    #[test]
+    fn the_no_outlet_control_fix_removes_the_shutdown_delay() {
+        let fixed = layout().with_fixes(&[Fix::NoOutletControl]);
+
+        let reports = testing::on_mains();
+
+        assert!(layout().capabilities(&reports).can_cut_outlets);
+        assert!(!fixed.capabilities(&reports).can_cut_outlets);
     }
 
     #[test]

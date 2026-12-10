@@ -81,6 +81,13 @@ impl Quirk {
 pub enum Fix {
     /// Multiplies a voltage by `factor`, for a UPS whose descriptor specifies the wrong scale.
     Scale { value: Voltage, factor: Factor },
+    /// Treats a runtime of zero as missing, for a UPS that reports zero for a few seconds while
+    /// it switches between mains and battery.
+    ZeroRuntimeIsUnknown,
+    /// Removes the shutdown and startup delays from the layout, for a UPS that accepts writes to
+    /// them and then ignores them. With the fix, the outlet command fails as unsupported. Without
+    /// it, the command succeeds and the UPS keeps its outlets on.
+    NoOutletControl,
 }
 
 impl Fix {
@@ -88,6 +95,8 @@ impl Fix {
     pub(super) fn key(self) -> Key {
         match self {
             Self::Scale { value, .. } => value.key(),
+            Self::ZeroRuntimeIsUnknown => Key::RunTimeToEmpty,
+            Self::NoOutletControl => Key::DelayBeforeShutdown,
         }
     }
 }
@@ -262,6 +271,22 @@ fixes = [{fixes}]"
         assert_eq!(
             parse(&format!("{fix}, {fix}")),
             "a quirk has two fixes for one value"
+        );
+    }
+
+    #[test]
+    fn a_fix_without_keys_parses_from_its_name() {
+        let quirk: Quirk = toml::from_str(
+            r#"
+            vendor_id = 0x06DA
+            fixes = [{ fix = "zero_runtime_is_unknown" }, { fix = "no_outlet_control" }]
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            quirk.fixes,
+            [Fix::ZeroRuntimeIsUnknown, Fix::NoOutletControl]
         );
     }
 

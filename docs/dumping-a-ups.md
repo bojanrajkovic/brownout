@@ -27,8 +27,8 @@ You need:
   `brownout` is on root's `PATH`. After a source build, use `./target/release/brownout` instead.
 - Root on that host, or a user in a group that can open the UPS's hidraw device, which is the
   `/dev/hidraw*` file that Linux creates for a HID device. brownout's package installs a udev rule
-  that gives the `brownout` group access to UPSes from the vendors in the README's hardware list.
-  For any other vendor, run as root.
+  that gives the `brownout` group access to UPSes from the vendors in the
+  [hardware list](hardware.md). For any other vendor, run as root.
 
 Dumping only reads from the UPS. It doesn't start a battery test, change the beeper, or cut power.
 
@@ -172,6 +172,8 @@ state with the values from step 1.
 If the UPS needs a quirk, add the entry to the built-in quirk table. In the test, build the driver
 with the IDs and the model from the `Model:` line, and pass it the built-in table. A quirk matches
 on those IDs and that model, so the test fails if the quirk stops applying.
+
+Add a row for the UPS to the [hardware list](hardware.md), and a section for any caveats.
 
 Open a pull request with the fixture and the test, and put the expected values in its description.
 If you can't write the test, open an issue and attach the dump directory and the expected values.

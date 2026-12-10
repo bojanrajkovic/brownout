@@ -1,0 +1,42 @@
+# Hardware
+
+brownout supports only the USB UPS models that it has a dump of. To add yours, follow
+[Dumping a new UPS](dumping-a-ups.md).
+
+| UPS | USB ID | Model string | Built-in fixes | Cuts its outlets |
+| --- | --- | --- | --- | --- |
+| CyberPower CP1500PFCLCD | 0764:0501 | `CP1500PFCLCD` | None | Untested |
+| Goldenmate UPS-1500VA-10BKW01-UG | 06da:ffff | `Smart-Battery` | `zero_runtime_is_unknown`, `no_outlet_control` | No |
+
+A quirk matches on the model string that the UPS reports over USB. The
+[Quirks section of the design doc](design.md#quirks) explains each fix and how to override a
+built-in quirk.
+
+## CyberPower CP1500PFCLCD
+
+The UPS counts its outlet delays in steps of 60 seconds, so brownout rounds a delay up to the next
+minute. brownout sends the UPS the outlet command, but we haven't tested whether the outlets turn
+off.
+
+## Goldenmate UPS-1500VA-10BKW01-UG
+
+We returned ours because it can't cut power to its outlets. The UPS ignores the outlet command, so
+its outlets stay on after the hosts shut down. If mains returns before the battery runs out, the
+outlets stay on the whole time, and the shut-down hosts stay off until someone presses their power
+buttons. If the battery runs out first, the UPS turns its outlets off but keeps reporting over USB.
+When mains returns, the UPS turns the outlets back on without a button press. Hosts set to power
+on when mains returns then boot.
+
+The UPS also has these faults:
+
+- It reports its battery voltage as a fixed 13.20 V, whatever the charge.
+- It reports a runtime of zero for a few seconds when it switches between mains and battery.
+  brownout treats that zero as unknown.
+- It reports low battery at about 30% charge.
+- For about 16 seconds after its USB cable is plugged back in, it reports made-up values. It
+  first reports that mains is present, with 50% charge and a battery voltage of 3.60 V. Then it
+  reports that it's on battery, and the reported charge drops 10 points every 2 seconds until it
+  reaches the real charge.
+
+The Goldenmate's product ID and model string are generic, so its built-in quirk can also match
+other UPS models that report the same values.

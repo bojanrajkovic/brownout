@@ -248,11 +248,13 @@ quirk with a model is more specific than a quirk with only a product ID. A quirk
 fix, and at most one fix for each value. Quirks apply to the HID driver, and the simulator ignores
 them.
 
-brownout has a built-in table of quirks, which has no entries yet. Each built-in quirk has a test
-that reads recorded reports from the UPS it matches. brownout adds the `[[quirk]]` entries in a
-server config file to the table, so you can fix a new UPS's readings without waiting for a
-release. When a `[[quirk]]` entry and a built-in quirk are equally specific, the `[[quirk]]`
-entry applies.
+brownout has a built-in table of quirks. Each built-in quirk has a test that reads recorded
+reports from the UPS it matches. brownout adds the `[[quirk]]` entries in a server config file to
+the table, so you can fix a new UPS's readings without waiting for a release. When a `[[quirk]]`
+entry and a built-in quirk are equally specific, the `[[quirk]]` entry applies. A built-in quirk
+can also match a UPS that it wasn't written for, because some vendors reuse generic IDs and model
+strings. If a built-in quirk gives wrong results for your UPS, add a `[[quirk]]` entry that has
+the same vendor ID, product ID, and model, and list the fixes that your UPS needs.
 
 The `Fix` enum lists the fixes:
 
@@ -786,7 +788,7 @@ The packages install the same files from `packaging/`:
 | `/usr/bin/brownout` | The binary |
 | `/usr/lib/systemd/system/brownout.service` | Runs `brownout run` with systemd sandboxing |
 | `/usr/lib/sysusers.d/brownout.conf` | Creates the `brownout` user |
-| `/usr/lib/udev/rules.d/70-brownout.rules` | Gives the `brownout` group access to the hidraw device of a CyberPower UPS |
+| `/usr/lib/udev/rules.d/70-brownout.rules` | Gives the `brownout` group access to the hidraw device of a CyberPower or Goldenmate UPS |
 | `/usr/share/polkit-1/rules.d/50-brownout.rules` | Lets the `brownout` user power the host off |
 | `/usr/lib/systemd/system-shutdown/brownout` | Runs `brownout kill-power` at the end of a power-off, if the flag file exists |
 | `/usr/lib/tmpfiles.d/brownout.conf` | Creates `/etc/brownout` and `/run/brownout`. `/run/brownout` must remain after the service stops so that the shutdown hook can read the flag |

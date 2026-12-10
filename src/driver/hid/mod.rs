@@ -462,6 +462,80 @@ mod tests {
         assert_eq!(driver.transport.sent, [[2, 1, 0, 120, 0]]);
     }
 
+    /// Builds a driver that reads the recorded Goldenmate UPS-1500VA-10BKW01-UG reports and
+    /// applies the built-in quirks with no `[[quirk]]` entries.
+    fn goldenmate_ups_1500va() -> HidDriver<FakeTransport> {
+        let identity = DeviceIdentity {
+            vendor_id: 0x06da,
+            product_id: 0xffff,
+            model: "Smart-Battery".to_owned(),
+            serial: Some("000000000000".to_owned()),
+        };
+
+        recorded(
+            identity,
+            "goldenmate-ups-1500va-10bkw01-ug",
+            &quirk::table(&[]),
+        )
+    }
+
+    #[test]
+    fn the_driver_reads_a_goldenmate_ups_1500va_10bkw01_ug() {
+        let mut driver = goldenmate_ups_1500va();
+
+        let state = driver.read().unwrap();
+
+        assert_eq!(
+            state,
+            UpsState {
+                power_source: PowerSource::Mains,
+                charge_state: ChargeState::Charging,
+                ups_low_battery: false,
+                alarms: Alarms::empty(),
+                battery_charge: Some(Percent::new(87.0).unwrap()),
+                // On mains the UPS reports 9999 minutes. On battery it reports an estimate.
+                runtime: Some(Duration::from_mins(9999)),
+                battery_voltage: Some(Volts::new(13.2).unwrap()),
+                load: None,
+                real_power: None,
+                nominal_real_power: None,
+                input_voltage: None,
+                output_voltage: None,
+                low_transfer_voltage: None,
+                high_transfer_voltage: None,
+                self_test_result: None,
+                beeper_enabled: None,
+            }
+        );
+        assert!(!driver.capabilities().can_cut_outlets);
+    }
+
+    #[test]
+    fn the_driver_reads_a_zero_runtime_from_a_goldenmate_ups_1500va_10bkw01_ug_as_unknown() {
+        let mut driver = goldenmate_ups_1500va();
+        // Bytes 12 to 15 of report 1 contain the runtime in seconds.
+        let status = driver.transport.reports.get_mut(&1).unwrap();
+        status[12..16].fill(0);
+
+        let state = driver.read().unwrap();
+
+        assert_eq!(state.runtime, None);
+    }
+
+    #[test]
+    fn for_a_goldenmate_ups_1500va_10bkw01_ug_the_outlet_command_fails_before_it_writes_a_report() {
+        let mut driver = goldenmate_ups_1500va();
+
+        let error = driver
+            .command(Command::ShutdownReturn {
+                delay: Duration::from_mins(1),
+            })
+            .unwrap_err();
+
+        assert!(matches!(error, DriverError::Unsupported(_)));
+        assert!(driver.transport.sent.is_empty());
+    }
+
     #[test]
     fn with_the_no_outlet_control_fix_the_outlet_command_fails_before_it_writes_a_report() {
         let quirk = Quirk {

@@ -18,8 +18,14 @@ is untested on hardware.
 
 ## Hardware
 
-brownout supports only the UPS models that it has a dump of. Today that's a CyberPower
-CP1500PFCLCD on USB. To add yours, follow [Dumping a new UPS](docs/dumping-a-ups.md).
+brownout supports only the USB UPS models that it has a dump of:
+
+- CyberPower CP1500PFCLCD.
+- Goldenmate UPS-1500VA-10BKW01-UG. It reports its status, charge, runtime, and battery voltage.
+  It ignores the outlet command, so brownout can't cut power to its outlets after the hosts shut
+  down.
+
+To add yours, follow [Dumping a new UPS](docs/dumping-a-ups.md).
 
 ## Design
 

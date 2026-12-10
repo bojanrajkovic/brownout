@@ -159,7 +159,16 @@ impl TryFrom<f64> for Factor {
 ///
 /// Each quirk has a test that reads recorded reports from the UPS it matches.
 fn built_in() -> Vec<Quirk> {
-    Vec::new()
+    vec![
+        // Goldenmate UPS-1500VA-10BKW01-UG. Other UPSes may share its generic product ID or its
+        // generic model string, so the entry matches on both.
+        Quirk {
+            vendor_id: 0x06da,
+            product_id: Some(0xffff),
+            model: Some("Smart-Battery".to_owned()),
+            fixes: vec![Fix::ZeroRuntimeIsUnknown, Fix::NoOutletControl],
+        },
+    ]
 }
 
 /// Returns the built-in quirks followed by `configured`, which are the `[[quirk]]` entries of the

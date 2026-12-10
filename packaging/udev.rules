@@ -1,2 +1,3 @@
-# Gives the brownout group access to the hidraw device of a CyberPower UPS.
+# Gives the brownout group access to the hidraw device of a CyberPower or Goldenmate UPS.
 ACTION!="remove", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0764", GROUP="brownout", MODE="0660"
+ACTION!="remove", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="06da", GROUP="brownout", MODE="0660"

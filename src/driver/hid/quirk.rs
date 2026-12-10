@@ -17,7 +17,8 @@ pub struct Quirk {
     pub product_id: Option<u16>,
     /// A quirk with a model matches only a UPS that reports exactly this model string.
     pub model: Option<String>,
-    /// At least one fix, and at most one fix for each value.
+    /// At most one fix for each value. A `[[quirk]]` entry with an empty list overrides an
+    /// equally specific built-in quirk, so brownout applies no fixes to that UPS.
     pub fixes: Vec<Fix>,
 }
 
@@ -32,8 +33,6 @@ struct RawQuirk {
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum InvalidQuirk {
-    #[error("a quirk needs at least one fix")]
-    NoFixes,
     #[error("a quirk has two fixes for one value")]
     TwoFixesForOneValue,
 }
@@ -42,9 +41,6 @@ impl TryFrom<RawQuirk> for Quirk {
     type Error = InvalidQuirk;
 
     fn try_from(raw: RawQuirk) -> Result<Self, InvalidQuirk> {
-        if raw.fixes.is_empty() {
-            return Err(InvalidQuirk::NoFixes);
-        }
         let values: BTreeSet<Key> = raw.fixes.iter().map(|fix| fix.key()).collect();
         if values.len() != raw.fixes.len() {
             return Err(InvalidQuirk::TwoFixesForOneValue);
@@ -159,7 +155,16 @@ impl TryFrom<f64> for Factor {
 ///
 /// Each quirk has a test that reads recorded reports from the UPS it matches.
 fn built_in() -> Vec<Quirk> {
-    Vec::new()
+    vec![
+        // Goldenmate UPS-1500VA-10BKW01-UG. Other UPSes may share its generic product ID or its
+        // generic model string, so the entry matches on both.
+        Quirk {
+            vendor_id: 0x06da,
+            product_id: Some(0xffff),
+            model: Some("Smart-Battery".to_owned()),
+            fixes: vec![Fix::ZeroRuntimeIsUnknown, Fix::NoOutletControl],
+        },
+    ]
 }
 
 /// Returns the built-in quirks followed by `configured`, which are the `[[quirk]]` entries of the
@@ -255,23 +260,38 @@ mod tests {
     }
 
     #[test]
-    fn a_quirk_without_fixes_or_with_two_fixes_for_one_value_is_invalid() {
-        let parse = |fixes: &str| {
-            toml::from_str::<Quirk>(&format!(
-                "vendor_id = 0x0764
-fixes = [{fixes}]"
-            ))
-            .unwrap_err()
-            .message()
-            .to_owned()
-        };
+    fn a_quirk_with_two_fixes_for_one_value_is_invalid() {
         let fix = r#"{ fix = "scale", value = "battery_voltage", factor = 2 }"#;
 
-        assert_eq!(parse(""), "a quirk needs at least one fix");
-        assert_eq!(
-            parse(&format!("{fix}, {fix}")),
-            "a quirk has two fixes for one value"
-        );
+        let error = toml::from_str::<Quirk>(&format!(
+            "vendor_id = 0x0764
+fixes = [{fix}, {fix}]"
+        ))
+        .unwrap_err();
+
+        assert_eq!(error.message(), "a quirk has two fixes for one value");
+    }
+
+    #[test]
+    fn an_entry_without_fixes_overrides_an_equally_specific_built_in_quirk() {
+        let configured: Quirk = toml::from_str(
+            r#"
+            vendor_id = 0x06DA
+            product_id = 0xFFFF
+            model = "Smart-Battery"
+            fixes = []
+            "#,
+        )
+        .unwrap();
+        let goldenmate = DeviceIdentity {
+            vendor_id: 0x06da,
+            product_id: 0xffff,
+            model: "Smart-Battery".to_owned(),
+            serial: None,
+        };
+
+        assert_ne!(select(&table(&[]), &goldenmate), []);
+        assert_eq!(select(&table(&[configured]), &goldenmate), []);
     }
 
     #[test]

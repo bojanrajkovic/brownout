@@ -27,7 +27,8 @@ You need:
   `brownout` is on root's `PATH`. After a source build, use `./target/release/brownout` instead.
 - Root on that host, or a user in a group that can open the UPS's hidraw device, which is the
   `/dev/hidraw*` file that Linux creates for a HID device. brownout's package installs a udev rule
-  that gives the `brownout` group access to CyberPower UPSes. For any other vendor, run as root.
+  that gives the `brownout` group access to UPSes from the vendors in the README's hardware list.
+  For any other vendor, run as root.
 
 Dumping only reads from the UPS. It doesn't start a battery test, change the beeper, or cut power.
 

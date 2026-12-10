@@ -17,7 +17,7 @@ use crate::driver::sim::{Scenario, SimDriver};
 use crate::driver::thread::{self, Handle};
 use crate::grpc::listen::{self, TlsReloader};
 use crate::grpc::service::{Channels, ClientEvent, UpsService};
-use crate::model::UpsState;
+use crate::model::{Capabilities, DeviceIdentity};
 use crate::mqtt;
 use crate::policy::{Action, Event, Machine, MissingReading, ShutdownPolicy, State, Trigger};
 use crate::shutdown::{Host, KillPowerFlag};
@@ -81,6 +81,7 @@ pub async fn run(
     let Handle {
         mut readings,
         commands,
+        capabilities,
     } = start_driver(&config.ups.driver, &config.quirks, options.poll_interval)?;
 
     telemetry::observe_ups(&config.ups_key, &readings);
@@ -125,7 +126,7 @@ pub async fn run(
                 {
                     info!(ups = %snapshot.identity, "reading the UPS");
                     identity = Some(snapshot.identity.clone());
-                    check_readings(&policy, &snapshot.state, machine.state())?;
+                    check_ups(&policy, capabilities.get(), &snapshot.identity, machine.state())?;
                 }
                 Event::Reading(Box::new(reading))
             }
@@ -154,19 +155,12 @@ pub async fn run(
                     policy_state
                         .send_replace((state, shutdown_trigger(state, trigger, started_by)));
                 }
-                Action::WriteKillPowerFlag => {
-                    if let Some(identity) = &identity {
-                        host.write_kill_power_flag(&KillPowerFlag {
-                            outlet_off_after: config.shutdown.outlet_off_after,
-                            identity: identity.clone(),
-                        });
-                    } else {
-                        // The policy starts a shutdown only after a reading with a snapshot.
-                        error!(
-                            "no reading has identified the UPS, so the kill-power flag is missing"
-                        );
-                    }
-                }
+                Action::WriteKillPowerFlag => write_kill_power_flag(
+                    &mut host,
+                    config.shutdown.outlet_off_after,
+                    identity.as_ref(),
+                    capabilities.get(),
+                ),
                 Action::OrderShutdown(client) => {
                     info!(?client, "ordering a client to shut down");
                     if let Some(order) = orders.remove(&client) {
@@ -301,14 +295,52 @@ fn start_local_socket(path: &Path, service: UpsService) -> Result<(), ServerErro
     }
 }
 
-/// Checks that the UPS reports every reading that a configured trigger needs. Once a shutdown has
-/// started, it logs a missing reading and returns `Ok`, because the host must still power off.
-fn check_readings(
+/// Writes the kill-power flag for the UPS that the server reads.
+fn write_kill_power_flag(
+    host: &mut impl Host,
+    outlet_off_after: Duration,
+    identity: Option<&DeviceIdentity>,
+    capabilities: Option<&Capabilities>,
+) {
+    let Some(identity) = identity else {
+        // The policy starts a shutdown only after a reading with a snapshot.
+        error!("no reading has identified the UPS, so the kill-power flag is missing");
+        return;
+    };
+
+    host.write_kill_power_flag(&KillPowerFlag {
+        outlet_off_after,
+        identity: identity.clone(),
+        // The driver thread sets the capabilities before it publishes a snapshot, so they're
+        // missing only if no reading has identified the UPS.
+        can_cut_outlets: capabilities.is_none_or(|capabilities| capabilities.can_cut_outlets),
+    });
+}
+
+/// Checks the UPS when the server first reads it. It logs a warning if the UPS can't cut its
+/// outlets, and returns an error if the UPS doesn't report a reading that a configured trigger
+/// needs. Once a shutdown has started, it logs a missing reading and returns `Ok`, because the
+/// host must still power off.
+fn check_ups(
     policy: &ShutdownPolicy,
-    ups: &UpsState,
+    capabilities: Option<&Capabilities>,
+    ups: &DeviceIdentity,
     state: State,
 ) -> Result<(), MissingReading> {
-    match (policy.check_readings(ups), state) {
+    // The driver thread sets the capabilities before it publishes a snapshot.
+    let Some(&capabilities) = capabilities else {
+        error!(%ups, "the UPS's capabilities are unknown, so brownout skipped its startup checks");
+        return Ok(());
+    };
+    if !capabilities.can_cut_outlets {
+        warn!(
+            %ups,
+            "the UPS can't cut power to its outlets, so after a shutdown it keeps powering the \
+             hosts until mains returns or its battery runs out"
+        );
+    }
+
+    match (policy.check_readings(capabilities), state) {
         (Err(error), State::ShuttingDown | State::PoweringOff) => {
             error!(%error, "continuing the shutdown");
             Ok(())
@@ -363,6 +395,53 @@ mod tests {
         assert_eq!(
             shutdown_trigger(State::PoweringOff, None, started_by),
             started_by
+        );
+    }
+
+    /// A host that records each kill-power flag that the server writes.
+    #[derive(Default)]
+    struct FlagHost(Vec<KillPowerFlag>);
+
+    impl Host for FlagHost {
+        fn shutdown_in_progress(&self) -> bool {
+            false
+        }
+
+        fn write_kill_power_flag(&mut self, flag: &KillPowerFlag) {
+            self.0.push(flag.clone());
+        }
+
+        fn power_off(&mut self) {}
+    }
+
+    #[test]
+    fn the_flag_records_a_ups_that_cannot_cut_its_outlets() {
+        let mut host = FlagHost::default();
+        let identity = DeviceIdentity {
+            vendor_id: 0x06DA,
+            product_id: 0xFFFF,
+            model: "Smart-Battery".to_owned(),
+            serial: None,
+        };
+        let capabilities = Capabilities {
+            can_cut_outlets: false,
+            reports_runtime: true,
+        };
+
+        write_kill_power_flag(
+            &mut host,
+            Duration::from_mins(1),
+            Some(&identity),
+            Some(&capabilities),
+        );
+
+        assert_eq!(
+            host.0,
+            [KillPowerFlag {
+                outlet_off_after: Duration::from_mins(1),
+                identity,
+                can_cut_outlets: false,
+            }]
         );
     }
 

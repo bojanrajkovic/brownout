@@ -23,7 +23,8 @@ use serde::Deserialize;
 
 use super::{Driver, DriverError};
 use crate::model::{
-    Alarms, ChargeState, Command, DeviceIdentity, Load, Percent, PowerSource, UpsState, Volts,
+    Alarms, Capabilities, ChargeState, Command, DeviceIdentity, Load, Percent, PowerSource,
+    UpsState, Volts,
 };
 
 /// A timeline of changes to a simulated UPS.
@@ -69,6 +70,8 @@ pub struct SimDriver<C> {
     next: Option<Step>,
     state: UpsState,
     lost: bool,
+    /// Whether a step of the scenario sets the runtime.
+    reports_runtime: bool,
     clock: C,
 }
 
@@ -81,6 +84,7 @@ impl<C: FnMut() -> Duration + Send> SimDriver<C> {
     pub fn new(scenario: Scenario, clock: C) -> Self {
         let mut steps = scenario.steps;
         steps.sort_by_key(|step| step.at);
+        let reports_runtime = steps.iter().any(|step| step.runtime.is_some());
         let mut steps = steps.into_iter();
         Self {
             identity: DeviceIdentity {
@@ -110,6 +114,7 @@ impl<C: FnMut() -> Duration + Send> SimDriver<C> {
                 beeper_enabled: None,
             },
             lost: false,
+            reports_runtime,
             clock,
         }
     }
@@ -161,6 +166,15 @@ impl<C: FnMut() -> Duration + Send> Driver for SimDriver<C> {
             self.state.beeper_enabled = Some(enabled);
         }
         Ok(())
+    }
+
+    /// Returns the capabilities of a simulated UPS, which accepts the outlet command and reports
+    /// its runtime if a step of the scenario sets one.
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            can_cut_outlets: true,
+            reports_runtime: self.reports_runtime,
+        }
     }
 }
 

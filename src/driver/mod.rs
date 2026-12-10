@@ -4,7 +4,7 @@ use std::error::Error as _;
 
 use thiserror::Error;
 
-use crate::model::{Command, DeviceIdentity, UpsState};
+use crate::model::{Capabilities, Command, DeviceIdentity, UpsState};
 
 pub mod hid;
 pub mod sim;
@@ -87,4 +87,8 @@ pub trait Driver: Send {
     ///
     /// Returns [`DriverError`] if the UPS doesn't respond.
     fn command(&mut self, command: Command) -> Result<(), DriverError>;
+
+    /// Returns what the UPS reports and what it can do, as of the last successful read. The
+    /// driver thread calls this once, after the first read.
+    fn capabilities(&self) -> Capabilities;
 }

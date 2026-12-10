@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
-use crate::model::{PowerSource, Reading, UpsState};
+use crate::model::{Capabilities, PowerSource, Reading};
 
 /// How many consecutive readings must show a runtime below `runtime_below` before the trigger
 /// fires. One reading isn't enough, because a UPS can report a single wrong value and a shutdown
@@ -77,10 +77,10 @@ impl ShutdownPolicy {
     ///
     /// # Errors
     ///
-    /// Returns [`MissingReading`] if `runtime_below` is set and `state.runtime` is `None`. A
-    /// `runtime_below` trigger can never fire on a UPS that doesn't report its runtime.
-    pub fn check_readings(&self, state: &UpsState) -> Result<(), MissingReading> {
-        if self.triggers.runtime_below().is_some() && state.runtime.is_none() {
+    /// Returns [`MissingReading`] if `runtime_below` is set and the UPS doesn't report its
+    /// runtime, because the trigger could never fire.
+    pub fn check_readings(&self, capabilities: Capabilities) -> Result<(), MissingReading> {
+        if self.triggers.runtime_below().is_some() && !capabilities.reports_runtime {
             return Err(MissingReading {
                 trigger: "runtime_below",
                 reading: "its runtime",
@@ -362,7 +362,7 @@ mod tests {
     use std::time::SystemTime;
 
     use super::*;
-    use crate::model::{Alarms, ChargeState, DeviceIdentity, Snapshot};
+    use crate::model::{Alarms, ChargeState, DeviceIdentity, Snapshot, UpsState};
 
     const CLIENT: ClientId = ClientId(1);
 
@@ -777,11 +777,14 @@ mod tests {
         assert_eq!(actions, [Action::OrderShutdown(CLIENT)]);
     }
 
+    const WITHOUT_RUNTIME: Capabilities = Capabilities {
+        can_cut_outlets: true,
+        reports_runtime: false,
+    };
+
     #[test]
     fn check_readings_rejects_a_ups_without_runtime_when_runtime_below_is_set() {
-        let error = policy()
-            .check_readings(&state(PowerSource::Mains, None))
-            .unwrap_err();
+        let error = policy().check_readings(WITHOUT_RUNTIME).unwrap_err();
 
         assert_eq!(
             error.to_string(),
@@ -796,10 +799,7 @@ mod tests {
             ..policy()
         };
 
-        assert_eq!(
-            policy.check_readings(&state(PowerSource::Mains, None)),
-            Ok(())
-        );
+        assert_eq!(policy.check_readings(WITHOUT_RUNTIME), Ok(()));
     }
 
     /// Checks the machine against a small model of the shutdown rules, over generated sequences

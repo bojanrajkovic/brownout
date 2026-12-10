@@ -15,8 +15,8 @@ use thiserror::Error;
 use super::quirk::Fix;
 
 use crate::model::{
-    Alarms, ChargeState, Load, Percent, PowerSource, RealPower, RealPowerSource, SelfTestResult,
-    UpsState, Volts, Watts,
+    Alarms, Capabilities, ChargeState, Load, Percent, PowerSource, RealPower, RealPowerSource,
+    SelfTestResult, UpsState, Volts, Watts,
 };
 
 /// The HID unit code for volts.
@@ -213,14 +213,14 @@ pub struct Item {
 }
 
 impl Item {
-    /// Returns the factor that converts the field's physical value to volts, watts, seconds, or
-    /// percent.
+    /// Returns the base-10 exponent that converts the field's physical value to volts, watts,
+    /// seconds, or percent.
     ///
     /// A HID descriptor expresses a volt or a watt in centimeters, grams, seconds, and amperes.
     /// The HID unit of voltage is cm²·g·s⁻³·A⁻¹, and the HID unit of power is cm²·g·s⁻³. The
     /// SI volt is m²·kg·s⁻³·A⁻¹ and the SI watt is m²·kg·s⁻³, so each is 10⁷ times larger than
     /// its HID unit. A unit exponent of 7 means whole volts or watts.
-    fn unit_factor(&self) -> f64 {
+    fn unit_exponent(&self) -> i32 {
         let exponent = self
             .field
             .unit_exponent
@@ -230,7 +230,7 @@ impl Item {
             _ => 0,
         };
 
-        10f64.powi(exponent - base)
+        exponent - base
     }
 
     /// Returns the logical range and the physical range of the field. When a descriptor omits the
@@ -279,7 +279,7 @@ impl Item {
                 + physical_minimum
         };
 
-        Some(physical * self.unit_factor())
+        Some(times_power_of_ten(physical, self.unit_exponent()))
     }
 
     /// Writes `value`, in the same units that [`Item::read`] returns, into the field's bits of
@@ -290,7 +290,7 @@ impl Item {
         }
         let ((logical_minimum, logical_maximum), (physical_minimum, physical_maximum)) =
             self.ranges();
-        let physical = value / self.unit_factor();
+        let physical = times_power_of_ten(value, -self.unit_exponent());
         let span = physical_maximum - physical_minimum;
         let logical = if self.is_quantity {
             let logical = if span == 0.0 {
@@ -344,6 +344,17 @@ impl Item {
     }
 }
 
+/// Returns `value` × 10^`exponent`. For a negative exponent, the function divides by a power of
+/// ten instead of multiplying by its inverse, because binary floating point can't represent the
+/// inverse exactly: 1320 times 0.01 is 13.200000000000001, but 1320 divided by 100 is 13.2.
+fn times_power_of_ten(value: f64, exponent: i32) -> f64 {
+    if exponent < 0 {
+        value / 10f64.powi(-exponent)
+    } else {
+        value * 10f64.powi(exponent)
+    }
+}
+
 /// Where each value is in a UPS's feature reports.
 #[derive(Debug, Clone)]
 pub struct Layout {
@@ -352,6 +363,8 @@ pub struct Layout {
     lengths: BTreeMap<u8, usize>,
     /// The factor that a quirk multiplies each reading by.
     factors: BTreeMap<Key, f64>,
+    /// The values that a quirk turns into a missing reading when they're zero.
+    zero_is_unknown: BTreeSet<Key>,
 }
 
 impl Layout {
@@ -398,10 +411,11 @@ impl Layout {
             items,
             lengths,
             factors: BTreeMap::new(),
+            zero_is_unknown: BTreeSet::new(),
         })
     }
 
-    /// Returns a layout that applies a quirk's `fixes` to the values it reads.
+    /// Returns a layout that applies a quirk's `fixes` to the values it reads and writes.
     #[must_use]
     pub fn with_fixes(mut self, fixes: &[Fix]) -> Self {
         for fix in fixes {
@@ -409,10 +423,36 @@ impl Layout {
                 Fix::Scale { factor, .. } => {
                     self.factors.insert(fix.key(), factor.get());
                 }
+                Fix::ZeroRuntimeIsUnknown => {
+                    self.zero_is_unknown.insert(fix.key());
+                }
+                Fix::NoOutletControl => {
+                    self.items.remove(&Key::DelayBeforeShutdown);
+                    self.items.remove(&Key::DelayBeforeStartup);
+                }
             }
         }
 
         self
+    }
+
+    /// Returns what the UPS can do, based on the reports from one poll. The UPS can cut its
+    /// outlets if the layout has a writable shutdown delay, which the outlet command sets. The
+    /// UPS reports its runtime if `reports` contains the runtime's field, even when a quirk
+    /// treats the value as missing. The check uses a polled report instead of the descriptor,
+    /// because some UPSes describe a report and then never return it.
+    #[must_use]
+    pub fn capabilities(&self, reports: &Reports) -> Capabilities {
+        let reports_runtime = self.items.get(&Key::RunTimeToEmpty).is_some_and(|item| {
+            reports
+                .get(&item.report)
+                .is_some_and(|report| item.read(report).is_some())
+        });
+
+        Capabilities {
+            can_cut_outlets: self.writable_report(Key::DelayBeforeShutdown).is_some(),
+            reports_runtime,
+        }
     }
 
     /// Returns the ID and the length in bytes of each report that a poll reads.
@@ -456,6 +496,9 @@ impl Layout {
         let item = self.items.get(&key)?;
 
         let value = item.read(reports.get(&item.report)?)?;
+        if value == 0.0 && self.zero_is_unknown.contains(&key) {
+            return None;
+        }
 
         Some(match self.factors.get(&key) {
             // Rounding to a millivolt removes the error of the multiplication, so that 13.6 V
@@ -852,6 +895,60 @@ mod tests {
         assert_eq!(state.nominal_real_power, Some(Watts::new(900.0).unwrap()));
         assert_eq!(state.self_test_result, Some(SelfTestResult::Passed));
         assert_eq!(state.beeper_enabled, Some(true));
+    }
+
+    #[test]
+    fn a_negative_exponent_scales_without_floating_point_error() {
+        assert_eq!(times_power_of_ten(1320.0, -2), 13.2);
+        assert_eq!(times_power_of_ten(13.2, 2), 1320.0);
+    }
+
+    #[test]
+    fn a_zero_runtime_is_missing_only_with_its_fix() {
+        let mut reports = testing::on_mains();
+        reports.insert(testing::RUNTIME, vec![testing::RUNTIME, 0, 0]);
+
+        let without_fix = layout().decode(&reports).unwrap();
+        let with_fix = layout()
+            .with_fixes(&[Fix::ZeroRuntimeIsUnknown])
+            .decode(&reports)
+            .unwrap();
+
+        assert_eq!(without_fix.runtime, Some(Duration::ZERO));
+        assert_eq!(with_fix.runtime, None);
+    }
+
+    #[test]
+    fn a_ups_reports_its_runtime_only_when_a_poll_returns_the_runtime_report() {
+        let mut zero = testing::on_mains();
+        zero.insert(testing::RUNTIME, vec![testing::RUNTIME, 0, 0]);
+        let mut missing = testing::on_mains();
+        missing.remove(&testing::RUNTIME);
+        let fixed = layout().with_fixes(&[Fix::ZeroRuntimeIsUnknown]);
+
+        // A zero that the fix reads as missing still shows that the UPS reports a runtime.
+        assert!(fixed.capabilities(&zero).reports_runtime);
+        assert!(!fixed.capabilities(&missing).reports_runtime);
+    }
+
+    #[test]
+    fn a_nonzero_runtime_is_unchanged_by_its_fix() {
+        let state = layout()
+            .with_fixes(&[Fix::ZeroRuntimeIsUnknown])
+            .decode(&testing::on_mains())
+            .unwrap();
+
+        assert_eq!(state.runtime, Some(Duration::from_mins(25)));
+    }
+
+    #[test]
+    fn the_no_outlet_control_fix_removes_the_shutdown_delay() {
+        let fixed = layout().with_fixes(&[Fix::NoOutletControl]);
+
+        let reports = testing::on_mains();
+
+        assert!(layout().capabilities(&reports).can_cut_outlets);
+        assert!(!fixed.capabilities(&reports).can_cut_outlets);
     }
 
     #[test]

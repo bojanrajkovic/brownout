@@ -107,8 +107,14 @@ pub trait Driver: Send {
     fn identity(&self) -> &DeviceIdentity;
     fn read(&mut self) -> Result<UpsState, DriverError>;
     fn command(&mut self, cmd: Command) -> Result<(), DriverError>;
+    fn capabilities(&self) -> Capabilities; // whether the UPS can cut its outlets and reports its runtime
 }
 ```
+
+`capabilities` returns whether the UPS can cut its outlets and whether it reports its runtime.
+The server checks the capabilities instead of a reading, because a UPS that reports its runtime
+can still omit it from one reading. The driver thread publishes the capabilities once, before its
+first snapshot.
 
 The trait is synchronous because USB HID calls block. Each driver runs on its own thread. At
 startup, brownout starts that thread with a function that opens a `HidDriver` or a `SimDriver`,
@@ -253,10 +259,25 @@ The `Fix` enum lists the fixes:
 | `fix` | Keys | Effect |
 | --- | --- | --- |
 | `scale` | `value`, `factor` | Multiplies a voltage by `factor`, which must be above zero |
+| `zero_runtime_is_unknown` | | Treats a runtime of zero as missing |
+| `no_outlet_control` | | Drops the shutdown and startup delays, so the outlet command fails as unsupported |
 
 Add a `Fix` variant when a real UPS needs a fix that the enum doesn't have. For `scale`, `value`
 is `battery_voltage`, `input_voltage`, `output_voltage`, `low_transfer_voltage`, or
 `high_transfer_voltage`.
+
+`zero_runtime_is_unknown` is for a UPS that reports a runtime of zero for a few seconds while it
+switches between mains and battery. Without the fix, a `runtime_below` trigger counts those
+readings as low runtime and can start a shutdown. With the fix, brownout treats a zero as a
+missing runtime, and a missing runtime leaves the trigger's count unchanged. The fix also hides a
+real runtime of zero, so on that UPS, set `on_battery_for` as well as `runtime_below`.
+
+`no_outlet_control` is for a UPS that accepts writes to the delays and then ignores them. That
+UPS keeps powering the hosts after they shut down, until mains returns or the battery runs out.
+Without the fix, `kill-power` reports that the UPS will cut its outlets, but the outlets stay on.
+With the fix, the server logs a warning the first time it reads the UPS, and `kill-power` skips
+the command. Either way, a host whose firmware powers it on after a power loss stays off if mains
+returns before the battery runs out, because its power supply never lost power.
 
 ### Simulator
 
@@ -320,8 +341,10 @@ brownout protects the triggers against bad UPS data in three ways:
 
 - `runtime_below` fires only after three consecutive readings below the threshold, because a UPS
   can report one wrong value and a shutdown can't be cancelled.
-- brownout exits at its first reading if the UPS doesn't report a value that a configured trigger
-  needs, such as runtime for `runtime_below`.
+- brownout exits at its first reading if the UPS can't report a value that a configured trigger
+  needs, such as runtime for `runtime_below`. brownout checks whether the UPS returned the report
+  that contains the value, not the value itself. A UPS whose quirk treats a zero runtime as
+  missing still passes the check.
 - The policy ignores the UPS's own low-battery flag, because some UPSes set it wrongly. brownout
   still reports the flag in its telemetry.
 
@@ -388,16 +411,18 @@ sequenceDiagram
   with the flag. A polkit rule lets the `brownout` user power off even while other users are
   logged in or a program holds a block inhibitor.
 - **The flag file records that a shutdown has started.** On entering `ShuttingDown`, the server
-  writes the device identity and outlet delay to `/run/brownout/killpower`. If brownout restarts
-  and finds the file, it resumes `ShuttingDown`. Booting clears `/run`, so the file is gone when the
-  hosts come back up.
+  writes three values to `/run/brownout/killpower`: the device identity, the outlet delay, and
+  whether the UPS can cut its outlets. If brownout restarts and finds the file, it resumes `ShuttingDown`.
+  Booting clears `/run`, so the file is gone when the hosts come back up.
 - **Late clients still receive the order.** The server sends `ShutdownOrder` to every client that
   asks for shutdown orders and connects while the server is in `ShuttingDown`.
 - **brownout sends the outlet command last.** The packaged systemd shutdown hook runs after every
   service has stopped and most filesystems are unmounted. systemd keeps `/run` and the root
   filesystem available to hooks. If the flag file exists, the hook runs
   `brownout kill-power --flag /run/brownout/killpower`. That command needs only the flag file and
-  the USB device, so it works without D-Bus or the TOML file.
+  the USB device, so it works without D-Bus or the TOML file. `kill-power` skips the command when
+  the flag says that the UPS can't cut its outlets. The server sets that value after it applies
+  the quirks, so `kill-power` doesn't need the TOML file to know about them.
 - **brownout retries failed steps.** It repeats the `PowerOff` call every few seconds until logind
   accepts it. `kill-power` sends the outlet command again 2 seconds after an attempt fails. It
   gives up after a minute, because systemd ends a shutdown hook after 90 seconds. It retries only

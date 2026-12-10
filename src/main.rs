@@ -173,7 +173,14 @@ fn probe(dump: Option<&Path>, config: Option<&Path>) -> anyhow::Result<()> {
 /// Sends the outlet command to the UPS that the flag file identifies.
 fn kill_power(flag: &Path) -> anyhow::Result<()> {
     let flag = KillPowerFlag::read(flag)?;
-    // The outlet command writes a delay, and a quirk changes only readings.
+    if !flag.can_cut_outlets {
+        println!(
+            "brownout skipped the outlet command because the UPS can't cut power to its outlets."
+        );
+        return Ok(());
+    }
+    // The server applied the quirks before it wrote the flag, and the flag records whether the
+    // UPS accepts the command. `kill-power` opens the UPS without the quirks.
     let open = || usb::find()?.into_driver(&[]);
 
     shutdown::kill_power(&flag, open, KILL_POWER_RETRY, KILL_POWER_GIVE_UP_AFTER)

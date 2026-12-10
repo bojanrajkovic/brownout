@@ -2,13 +2,14 @@
 
 use std::io;
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use tokio::sync::{oneshot, watch};
 use tracing::{info, warn};
 
 use super::{Driver, DriverError};
-use crate::model::{Command, DeviceIdentity, Reading, Snapshot};
+use crate::model::{Capabilities, Command, DeviceIdentity, Reading, Snapshot};
 use crate::telemetry;
 
 /// A command for the driver thread, and the channel on which the thread sends the command's
@@ -25,6 +26,9 @@ pub struct Handle {
     /// The latest reading. It's `Lost` until the first read succeeds.
     pub readings: watch::Receiver<Reading>,
     pub commands: mpsc::Sender<Request>,
+    /// What the UPS reports and what it can do. The poller sets it once, after the first
+    /// successful read and before it publishes the first `Live` reading.
+    pub capabilities: Arc<OnceLock<Capabilities>>,
 }
 
 /// Starts a thread that reads a UPS every `interval` and publishes each reading.
@@ -48,6 +52,7 @@ where
     });
     let (commands, requests) = mpsc::channel::<Request>();
     let mut poller = Poller::new(open);
+    let capabilities = Arc::clone(&poller.capabilities);
 
     std::thread::Builder::new()
         .name("driver".to_owned())
@@ -76,7 +81,11 @@ where
             }
         })?;
 
-    Ok(Handle { readings, commands })
+    Ok(Handle {
+        readings,
+        commands,
+        capabilities,
+    })
 }
 
 /// Reads a driver and turns each result into a [`Reading`]. It reopens the UPS after a failure.
@@ -89,6 +98,8 @@ struct Poller<D, O> {
     lost_since: Option<SystemTime>,
     /// Consecutive failed polls.
     failures: u32,
+    /// The capabilities of the first UPS that the poller read.
+    capabilities: Arc<OnceLock<Capabilities>>,
 }
 
 impl<D, O> Poller<D, O>
@@ -104,6 +115,7 @@ where
             last: None,
             lost_since: None,
             failures: 0,
+            capabilities: Arc::default(),
         }
     }
 
@@ -157,10 +169,13 @@ where
             state: device.read()?,
             identity: device.identity().clone(),
         };
-        self.device = Some(device);
         if self.identity.is_none() {
             self.identity = Some(snapshot.identity.clone());
+            // The poller sets the capabilities once, before the thread publishes its first
+            // snapshot, so a reader that receives a snapshot can also read the capabilities.
+            let _ = self.capabilities.set(device.capabilities());
         }
+        self.device = Some(device);
 
         Ok(snapshot)
     }
@@ -245,6 +260,13 @@ mod tests {
 
         fn command(&mut self, _: Command) -> Result<(), DriverError> {
             unreachable!("the poller sent a command to a UPS with the wrong identity")
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                can_cut_outlets: true,
+                reports_runtime: true,
+            }
         }
     }
 

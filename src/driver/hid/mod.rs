@@ -8,7 +8,7 @@ use tracing::{debug, info, warn};
 use self::layout::{Key, Layout, Reports};
 use self::quirk::Quirk;
 use super::{Driver, DriverError};
-use crate::model::{BatteryTest, Command, DeviceIdentity, UpsState};
+use crate::model::{BatteryTest, Capabilities, Command, DeviceIdentity, UpsState};
 
 pub mod fixture;
 pub mod layout;
@@ -48,6 +48,8 @@ pub struct HidDriver<T> {
     identity: DeviceIdentity,
     layout: Layout,
     transport: T,
+    /// What the UPS can do, as of the last successful read.
+    capabilities: Capabilities,
 }
 
 impl<T: Transport> HidDriver<T> {
@@ -70,8 +72,11 @@ impl<T: Transport> HidDriver<T> {
             info!(ups = %identity, ?fixes, "applying a quirk to the UPS's readings");
         }
 
+        let layout = Layout::parse(descriptor)?.with_fixes(fixes);
+
         Ok(Self {
-            layout: Layout::parse(descriptor)?.with_fixes(fixes),
+            capabilities: layout.capabilities(&Reports::new()),
+            layout,
             identity,
             transport,
         })
@@ -112,8 +117,10 @@ impl<T: Transport> Driver for HidDriver<T> {
 
     fn read(&mut self) -> Result<UpsState, DriverError> {
         let reports = self.poll()?;
+        let state = self.layout.decode(&reports)?;
+        self.capabilities = self.layout.capabilities(&reports);
 
-        Ok(self.layout.decode(&reports)?)
+        Ok(state)
     }
 
     fn command(&mut self, command: Command) -> Result<(), DriverError> {
@@ -143,6 +150,10 @@ impl<T: Transport> Driver for HidDriver<T> {
         self.transport.send_feature_report(&report)?;
 
         Ok(())
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.capabilities
     }
 }
 
@@ -449,6 +460,33 @@ mod tests {
         // The shutdown field rounds 30 seconds up to one step of 60 seconds. The driver adds the
         // minute to those 60 seconds, not to the requested 30 seconds.
         assert_eq!(driver.transport.sent, [[2, 1, 0, 120, 0]]);
+    }
+
+    #[test]
+    fn with_the_no_outlet_control_fix_the_outlet_command_fails_before_it_writes_a_report() {
+        let quirk = Quirk {
+            vendor_id: identity().vendor_id,
+            product_id: None,
+            model: None,
+            fixes: vec![quirk::Fix::NoOutletControl],
+        };
+        let mut driver = HidDriver::new(
+            identity(),
+            &testing::descriptor(),
+            FakeTransport::new(testing::on_mains()),
+            &[quirk],
+        )
+        .unwrap();
+
+        let error = driver
+            .command(Command::ShutdownReturn {
+                delay: Duration::from_mins(1),
+            })
+            .unwrap_err();
+
+        assert!(matches!(error, DriverError::Unsupported(_)));
+        assert!(driver.transport.sent.is_empty());
+        assert!(!driver.capabilities().can_cut_outlets);
     }
 
     #[test]

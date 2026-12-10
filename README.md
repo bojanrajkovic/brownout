@@ -18,19 +18,9 @@ is untested on hardware.
 
 ## Hardware
 
-brownout supports only the USB UPS models that it has a dump of:
-
-- CyberPower CP1500PFCLCD.
-- Goldenmate UPS-1500VA-10BKW01-UG, with caveats. We returned ours because it can't cut power to
-  its outlets.
-  - The UPS ignores the outlet command, so its outlets stay on after the hosts shut down. Because
-    the hosts never lose power, they stay off when mains returns.
-  - It reports its battery voltage as a fixed 13.20 V, whatever the charge.
-  - It reports a runtime of zero for a few seconds when it switches between mains and battery.
-    brownout treats that zero as unknown.
-  - It reports low battery at about 30% charge.
-
-To add yours, follow [Dumping a new UPS](docs/dumping-a-ups.md).
+brownout supports only the USB UPS models listed in [Hardware](docs/hardware.md), which also gives
+each model's quirk fixes and caveats. To add yours, follow
+[Dumping a new UPS](docs/dumping-a-ups.md).
 
 ## Design
 

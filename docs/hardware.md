@@ -31,6 +31,10 @@ the outlet command, the front panel counts down until the UPS turns the outlets 
 is present, the panel then counts down the startup delay, and the UPS turns the outlets back on
 without a button press.
 
+When mains power returns, the UPS reports for 2 or 3 seconds that it's on mains power but its
+battery is discharging. Then it reports that the battery is charging. The UPS's runtime estimate
+stays above zero each time it switches between mains power and battery.
+
 ## Goldenmate UPS-1500VA-10BKW01-UG
 
 We returned ours because it can't cut power to its outlets. The UPS ignores the outlet command, so

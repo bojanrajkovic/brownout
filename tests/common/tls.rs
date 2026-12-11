@@ -4,12 +4,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use brownout::grpc::client::ClientTls;
-use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+use rcgen::{
+    BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, PKCS_ECDSA_P256_SHA256,
+    SignatureAlgorithm,
+};
 
 /// A CA that signs the certificates of one test.
 pub struct Ca {
     issuer: Issuer<'static, KeyPair>,
     pem: String,
+    /// The algorithm of the CA's key and of the key in every certificate that the CA signs.
+    algorithm: &'static SignatureAlgorithm,
 }
 
 /// A certificate and its private key, both as PEM.
@@ -19,8 +24,15 @@ pub struct Signed {
 }
 
 impl Ca {
+    /// Returns a CA that uses ECDSA P-256 keys.
     pub fn new() -> Self {
-        let key = KeyPair::generate().unwrap();
+        Self::with_algorithm(&PKCS_ECDSA_P256_SHA256)
+    }
+
+    /// Returns a CA that uses `algorithm` for its own key and for the key in every certificate that
+    /// it signs.
+    pub fn with_algorithm(algorithm: &'static SignatureAlgorithm) -> Self {
+        let key = KeyPair::generate_for(algorithm).unwrap();
         let mut params = CertificateParams::new([]).unwrap();
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         let pem = params.self_signed(&key).unwrap().pem();
@@ -28,12 +40,13 @@ impl Ca {
         Self {
             issuer: Issuer::new(params, key),
             pem,
+            algorithm,
         }
     }
 
     /// Signs a certificate that has `dns_name` as its only DNS name.
     pub fn sign(&self, dns_name: &str) -> Signed {
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(self.algorithm).unwrap();
         let params = CertificateParams::new([dns_name.to_owned()]).unwrap();
         let cert = params.signed_by(&key, &self.issuer).unwrap();
 

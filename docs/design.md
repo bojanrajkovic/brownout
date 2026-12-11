@@ -558,8 +558,14 @@ even if a quantum computer later breaks X25519.
 The server selects the group that the client sent a key share for. A client that prefers another
 group, or doesn't support `X25519MLKEM768`, negotiates X25519 or a NIST curve.
 
-Certificates use classical signatures, such as ECDSA, because rustls doesn't verify ML-DSA
-certificates.
+ML-DSA is the post-quantum signature scheme from FIPS 204. In TLS 1.3, the server and the clients
+accept ML-DSA certificates as well as classical ones, such as ECDSA. rustls reads an ML-DSA private
+key from a PKCS#8 file that holds the 32-byte seed, the expanded key, or both. Public CAs, such as
+Let's Encrypt, issue only classical certificates, so ML-DSA needs a CA that you run yourself.
+brownout still connects to an MQTT broker or OTLP collector that has a certificate from a public CA.
+With ML-DSA-65, each side of the mTLS handshake sends about 8.5 KB of keys and signatures: the
+1,952-byte public key in its certificate, the CA's 3,309-byte signature on that certificate, and its
+own 3,309-byte handshake signature.
 
 A key in `[grpc.clients]` is a whole DNS name, and a wildcard is invalid. A certificate with
 several DNS names has the permissions of all of them. The server ignores case when it compares
@@ -852,7 +858,8 @@ Integration tests in `tests/` use shared helpers:
   receives a shutdown order whether the server accepts or rejects the new certificate.
 - `tests/post_quantum.rs` checks that the server accepts a gRPC client that supports only
   `X25519MLKEM768`, and that the gRPC client offers that group first to a server that prefers
-  X25519.
+  X25519. It also checks that a client and a server connect when the CA and both certificates use
+  ML-DSA-65 keys.
 - Recorded reports in `tests/fixtures/<model>/` test the HID driver without hardware.
 - `insta` snapshots check the discovery message and the state JSON.
 - `proptest` property tests generate inputs for the code whose rules are simple to state and easy

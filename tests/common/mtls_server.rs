@@ -44,8 +44,12 @@ impl Server {
     /// - `reader.test` has `read`
     /// - `admin.test` has `read` and `command`
     pub fn start(scenario: &str, on_battery_for: &str) -> Self {
+        Self::start_with_ca(scenario, on_battery_for, Ca::new())
+    }
+
+    /// Starts a server as [`Server::start`] does, with certificates that `ca` signs.
+    pub fn start_with_ca(scenario: &str, on_battery_for: &str, ca: Ca) -> Self {
         let directory = tempfile::tempdir().unwrap();
-        let ca = Ca::new();
         let ServerFiles {
             cert,
             key,

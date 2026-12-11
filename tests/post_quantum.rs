@@ -1,4 +1,5 @@
-//! Checks that both ends of the mTLS connection use hybrid post-quantum key exchange.
+//! Checks that both ends of the mTLS connection use hybrid post-quantum key exchange, and that
+//! they accept ML-DSA certificates.
 
 #[path = "common/host.rs"]
 mod host;
@@ -11,7 +12,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use brownout::grpc::client::{ServerUrl, connect_network};
+use brownout::grpc::proto::WatchRequest;
 use mtls_server::Server;
+use rcgen::PKCS_ML_DSA_65;
 use rustls::crypto::CryptoProvider;
 use rustls::crypto::aws_lc_rs::{
     self,
@@ -117,4 +120,20 @@ async fn the_client_offers_the_hybrid_group_first_to_a_server_that_prefers_x2551
     let group = connection.negotiated_key_exchange_group().unwrap();
     assert_eq!(group.name(), NamedGroup::X25519MLKEM768);
     client.abort();
+}
+
+#[tokio::test]
+async fn the_server_and_the_client_accept_ml_dsa_certificates() {
+    // The CA and both certificates use ML-DSA-65 keys, so the handshake succeeds only if both ends
+    // sign and verify with ML-DSA.
+    let server = Server::start_with_ca("long-outage", "1h", Ca::with_algorithm(&PKCS_ML_DSA_65));
+    let mut client = server.connect("reader.test").await;
+
+    let result = client
+        .watch(WatchRequest {
+            receive_shutdown_orders: false,
+        })
+        .await;
+
+    assert!(result.is_ok(), "the call failed: {result:?}");
 }

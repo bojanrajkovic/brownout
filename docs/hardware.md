@@ -6,6 +6,7 @@ brownout supports only the USB UPS models that it has a dump of. To add yours, f
 | UPS | USB ID | Model string | Built-in fixes | Cuts its outlets |
 | --- | --- | --- | --- | --- |
 | CyberPower CP1500PFCLCD | 0764:0501 | `CP1500PFCLCD` | None | Untested |
+| CyberPower CP1500PFCRM2U | 0764:0601 | `CP1500PFCRM2U` | None | Yes |
 | Goldenmate UPS-1500VA-10BKW01-UG | 06da:ffff | `Smart-Battery` | `zero_runtime_is_unknown`, `no_outlet_control` | No |
 
 A quirk matches on the model string that the UPS reports over USB. The
@@ -17,6 +18,18 @@ built-in quirk.
 The UPS counts its outlet delays in steps of 60 seconds, so brownout rounds a delay up to the next
 minute. brownout sends the UPS the outlet command, but we haven't tested whether the outlets turn
 off.
+
+## CyberPower CP1500PFCRM2U
+
+This is the rack-mount model of the CP1500PFCLCD, with a different product ID. `lsusb` lists the UPS
+as `PR1500LCDRT2U`, the name that the USB ID database has for product ID 0601. Unlike the
+CP1500PFCLCD, it reports its real power, so brownout uses the measured value instead of estimating
+it from the load.
+
+The UPS counts its outlet delays in steps of 60 seconds, like the CP1500PFCLCD. After brownout sends
+the outlet command, the front panel counts down until the UPS turns the outlets off. If mains power
+is present, the panel then counts down the startup delay, and the UPS turns the outlets back on
+without a button press.
 
 ## Goldenmate UPS-1500VA-10BKW01-UG
 

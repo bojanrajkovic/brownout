@@ -213,7 +213,8 @@ mod tests {
     use super::testing::FakeTransport;
     use super::*;
     use crate::model::{
-        Alarms, ChargeState, Load, Percent, PowerSource, RealPower, SelfTestResult, Volts, Watts,
+        Alarms, ChargeState, Load, Percent, PowerSource, RealPower, RealPowerSource,
+        SelfTestResult, Volts, Watts,
     };
 
     fn identity() -> DeviceIdentity {
@@ -373,6 +374,104 @@ mod tests {
         // The descriptor's physical range makes one step of each field 60 seconds. The startup
         // delay in report 0x16 is a minute longer than the shutdown delay in report 0x15.
         assert_eq!(driver.transport.sent, [[0x16, 3, 0], [0x15, 2, 0]]);
+    }
+
+    /// Builds a driver that reads the CP1500PFCRM2U reports recorded in
+    /// `tests/fixtures/<directory>` and applies only the built-in quirks.
+    fn cp1500pfcrm2u(directory: &str) -> HidDriver<FakeTransport> {
+        let identity = DeviceIdentity {
+            vendor_id: 0x0764,
+            product_id: 0x0601,
+            model: "CP1500PFCRM2U".to_owned(),
+            serial: Some("000000000000".to_owned()),
+        };
+
+        recorded(identity, directory, &quirk::table(&[]))
+    }
+
+    #[test]
+    fn the_driver_reads_a_cyberpower_cp1500pfcrm2u() {
+        let mut driver = cp1500pfcrm2u("cyberpower-cp1500pfcrm2u");
+
+        let state = driver.read().unwrap();
+
+        let volts = |volts| Some(Volts::new(volts).unwrap());
+        assert_eq!(
+            state,
+            UpsState {
+                power_source: PowerSource::Mains,
+                charge_state: ChargeState::Resting,
+                ups_low_battery: false,
+                alarms: Alarms::empty(),
+                battery_charge: Some(Percent::new(100.0).unwrap()),
+                runtime: Some(Duration::from_secs(11_300)),
+                // Two 12 V batteries in series read 26.8 V on float charge.
+                battery_voltage: volts(26.8),
+                load: Some(Load::new(3.0).unwrap()),
+                // Unlike the CP1500PFCLCD, this UPS reports its real power.
+                real_power: Some(RealPower {
+                    watts: Watts::new(35.0).unwrap(),
+                    source: RealPowerSource::Measured,
+                }),
+                nominal_real_power: Some(Watts::new(1000.0).unwrap()),
+                input_voltage: volts(116.0),
+                output_voltage: volts(116.0),
+                low_transfer_voltage: volts(98.0),
+                high_transfer_voltage: volts(140.0),
+                self_test_result: Some(SelfTestResult::NotRun),
+                beeper_enabled: Some(true),
+            }
+        );
+    }
+
+    #[test]
+    fn the_driver_reads_a_cyberpower_cp1500pfcrm2u_on_battery() {
+        let mut driver = cp1500pfcrm2u("cyberpower-cp1500pfcrm2u-on-battery");
+
+        let state = driver.read().unwrap();
+
+        let volts = |volts| Some(Volts::new(volts).unwrap());
+        assert_eq!(
+            state,
+            UpsState {
+                power_source: PowerSource::Battery,
+                charge_state: ChargeState::Discharging,
+                ups_low_battery: false,
+                alarms: Alarms::empty(),
+                battery_charge: Some(Percent::new(100.0).unwrap()),
+                runtime: Some(Duration::from_secs(9592)),
+                battery_voltage: volts(25.5),
+                load: Some(Load::new(4.0).unwrap()),
+                real_power: Some(RealPower {
+                    watts: Watts::new(41.0).unwrap(),
+                    source: RealPowerSource::Measured,
+                }),
+                nominal_real_power: Some(Watts::new(1000.0).unwrap()),
+                input_voltage: volts(0.0),
+                // On battery, the inverter generates the output, so it reads 120 V while the input
+                // reads 0 V.
+                output_voltage: volts(120.0),
+                low_transfer_voltage: volts(98.0),
+                high_transfer_voltage: volts(140.0),
+                self_test_result: Some(SelfTestResult::NotRun),
+                beeper_enabled: Some(true),
+            }
+        );
+    }
+
+    #[test]
+    fn the_driver_sends_a_cyberpower_cp1500pfcrm2u_its_shutdown_delay_in_minutes() {
+        let mut driver = cp1500pfcrm2u("cyberpower-cp1500pfcrm2u");
+
+        driver
+            .command(Command::ShutdownReturn {
+                delay: Duration::from_mins(1),
+            })
+            .unwrap();
+
+        // Like the CP1500PFCLCD, this UPS counts each delay in steps of 60 seconds, and the startup
+        // delay is a minute longer than the shutdown delay.
+        assert_eq!(driver.transport.sent, [[0x16, 2, 0], [0x15, 1, 0]]);
     }
 
     #[test]

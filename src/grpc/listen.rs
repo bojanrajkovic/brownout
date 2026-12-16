@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{VerifierBuilderError, WebPkiClientVerifier};
@@ -142,16 +143,20 @@ impl TlsFiles {
                     kind: "certificate",
                 })?;
         }
-        let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
-            .build()
-            .map_err(ListenError::ClientCa)?;
+        let provider = Arc::new(aws_lc_rs::default_provider());
+        let verifier =
+            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
+                .build()
+                .map_err(ListenError::ClientCa)?;
         let key = PrivateKeyDer::from_pem_slice(&read(&self.key)?).map_err(|_| {
             ListenError::InvalidPem {
                 path: self.key.clone(),
                 kind: "private key",
             }
         })?;
-        let mut config = ServerConfig::builder()
+        let mut config = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("aws-lc-rs supports the default TLS versions")
             .with_client_cert_verifier(verifier)
             .with_single_cert(certificates(&self.cert)?, key)
             .map_err(ListenError::Identity)?;

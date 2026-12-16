@@ -18,6 +18,7 @@ use rumqttc::{
     AsyncClient, Event, EventLoop, MqttOptions, Packet, PublishOptions, QoS, TlsConfiguration,
     Transport,
 };
+use rustls::crypto::aws_lc_rs;
 use rustls::{ClientConfig, RootCertStore};
 use serde_json::Value;
 
@@ -76,7 +77,9 @@ async fn subscribe(url: &BrokerUrl, test: &str, prefix: &str) -> (AsyncClient, E
     if url.tls {
         let mut roots = RootCertStore::empty();
         roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
-        let config = ClientConfig::builder()
+        let config = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("aws-lc-rs supports the default TLS versions")
             .with_root_certificates(roots)
             .with_no_client_auth();
         options.set_transport(Transport::Tls(TlsConfiguration::Rustls(Arc::new(config))));

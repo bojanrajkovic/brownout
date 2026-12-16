@@ -12,6 +12,7 @@ use rumqttc::{
     AsyncClient, Event, EventLoop, LastWill, MqttOptions, Packet, PublishOptions, QoS,
     TlsConfiguration, Transport,
 };
+use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{ClientConfig, RootCertStore};
@@ -159,7 +160,10 @@ fn tls(config: &Mqtt) -> Result<ClientConfig, MqttError> {
         }
     }
 
-    let builder = ClientConfig::builder().with_root_certificates(roots);
+    let builder = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .expect("aws-lc-rs supports the default TLS versions")
+        .with_root_certificates(roots);
     match &config.client_certificate {
         Some(ClientCertificate { cert, key }) => {
             let key_der =

@@ -34,8 +34,8 @@ tokio = { version = "1.54.2", features = ["sync", "rt-multi-thread", "macros", "
 tokio-rustls = { version = "0.26.6", default-features = false }
 tokio-stream = { version = "0.1.19", features = ["net"] }
 toml = "1.2.3"
-tonic = { version = "0.14.10", features = ["tls-aws-lc"] }
-tonic-prost = "0.14.10"
+tonic = { version = "0.14.11", features = ["tls-aws-lc"] }
+tonic-prost = "0.14.11"
 tower = { version = "0.5.3", features = ["util"] }
 tracing = "0.1.45"
 tracing-journald = "0.3.2"
@@ -61,7 +61,7 @@ tokio = { version = "1.54.2", features = ["process"] }
 toml = "1.2.3"
 
 [build-dependencies]
-tonic-prost-build = "0.14.10"
+tonic-prost-build = "0.14.11"
 
 [package.metadata.deb]
 maintainer = "brownout maintainers <bojanrajkovic@users.noreply.github.com>"

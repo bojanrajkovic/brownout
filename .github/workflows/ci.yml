@@ -36,8 +36,12 @@ jobs:
       - run: cargo test
       - name: Start an MQTT broker for the MQTT tests
         run: |
-          docker run --detach --publish 127.0.0.1:1883:1883 eclipse-mosquitto:2 mosquitto -c /mosquitto-no-auth.conf
-          timeout 30 bash -c 'until nc -z 127.0.0.1 1883; do sleep 0.5; done'
+          # Docker's port proxy accepts connections before the broker listens, so a TCP check
+          # isn't enough. The healthcheck publishes a message and succeeds once the broker answers.
+          docker run --detach --name mqtt-broker --publish 127.0.0.1:1883:1883 \
+            --health-cmd 'mosquitto_pub -t healthcheck -m ok' --health-interval 1s \
+            eclipse-mosquitto:2 mosquitto -c /mosquitto-no-auth.conf
+          timeout 30 bash -c 'until [ "$(docker inspect --format "{{.State.Health.Status}}" mqtt-broker)" = healthy ]; do sleep 0.5; done'
       - run: cargo test --test mqtt -- --ignored
         env:
           MQTT_TEST_BROKER: mqtt://127.0.0.1:1883

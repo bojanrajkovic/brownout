@@ -13,6 +13,16 @@ A quirk matches on the model string that the UPS reports over USB. The
 [Quirks section of the design doc](design.md#quirks) explains each fix and how to override a
 built-in quirk.
 
+## Battery tests
+
+During a quick or deep battery test, both CyberPower models report mains power and report the test
+as in progress until it ends. The shutdown policy stays in its `Online` state for the whole test,
+so a test can't start a shutdown.
+
+If the power is cut during a test, the CP1500PFCRM2U aborts the test within 2 seconds and reports
+that it's on battery. The policy then moves to `OnBattery`, and the shutdown triggers can fire as
+in any other power cut. We haven't cut the power during a test on the CP1500PFCLCD.
+
 ## CyberPower CP1500PFCLCD
 
 The UPS counts its outlet delays in steps of 60 seconds, so brownout rounds a delay up to the next

@@ -10,8 +10,8 @@ use tracing::{info, warn};
 
 use crate::driver::thread::Request;
 
-/// Starts a task that asks the driver thread to poll each time udev reports an event for a hidraw
-/// device.
+/// Starts a task that sends a poll request to the driver thread each time the socket from
+/// [`listen`] receives an event.
 ///
 /// An event for another HID device also causes a poll. If listening fails, brownout logs a warning,
 /// and the driver thread detects changes at the next regular poll.
@@ -19,8 +19,8 @@ use crate::driver::thread::Request;
 /// # Panics
 ///
 /// Panics if it's called outside a Tokio runtime.
-pub fn start(requests: mpsc::Sender<Request>) {
-    let events = match listen() {
+pub fn start(events: io::Result<AsyncMonitorSocket>, requests: mpsc::Sender<Request>) {
+    let events = match events {
         Ok(events) => events,
         Err(error) => {
             warn!(%error, "can't listen for udev events");
@@ -32,7 +32,15 @@ pub fn start(requests: mpsc::Sender<Request>) {
 
 /// Subscribes to udevd's events instead of the kernel's, because the kernel sends its event before
 /// udevd applies the rule that gives brownout access to the device.
-fn listen() -> io::Result<AsyncMonitorSocket> {
+///
+/// # Errors
+///
+/// Returns an error if brownout can't open the socket that receives the events.
+///
+/// # Panics
+///
+/// Panics if it's called outside a Tokio runtime.
+pub fn listen() -> io::Result<AsyncMonitorSocket> {
     MonitorBuilder::new()?
         .match_subsystem("hidraw")?
         .listen()?

@@ -358,8 +358,11 @@ fn start_driver(
         DriverConfig::Hid => {
             let quirks = quirk::table(quirks);
             let open = move || hid::usb::find()?.into_driver(&quirks);
+            // brownout listens for udev events before the driver thread first opens the UPS. In the
+            // opposite order, brownout would miss an event that arrived between the two steps.
+            let events = hotplug::listen();
             let handle = thread::spawn(open, poll_interval).map_err(ServerError::StartThread)?;
-            hotplug::start(handle.commands.clone());
+            hotplug::start(events, handle.commands.clone());
 
             Ok(handle)
         }

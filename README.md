@@ -22,6 +22,15 @@ brownout supports only the USB UPS models listed in [Hardware](docs/hardware.md)
 each model's quirk fixes and caveats. To add yours, follow
 [Dumping a new UPS](docs/dumping-a-ups.md).
 
+## Supported systems
+
+brownout runs on Linux hosts with systemd, glibc 2.34 or later, and polkit 121 or later. The .deb
+installs on Debian 12 and Ubuntu 24.04, and on later releases of both. The RPM installs on current
+Fedora releases.
+
+brownout needs polkit 121 because older versions can't read the JavaScript rule that lets the
+`brownout` user power the host off.
+
 ## Design
 
 [docs/design.md](docs/design.md) describes how brownout works: the UPS model, drivers, shutdown

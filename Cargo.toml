@@ -69,8 +69,9 @@ tonic-prost-build = "0.14.11"
 [package.metadata.deb]
 maintainer = "brownout maintainers <bojanrajkovic@users.noreply.github.com>"
 section = "admin"
-# polkitd 121 is the first version that reads JavaScript rules.
-depends = "$auto, systemd, polkitd (>= 121)"
+# polkitd 121 is the first version that reads JavaScript rules. procps provides /bin/kill, which
+# `systemctl reload brownout` runs.
+depends = "$auto, procps, systemd, polkitd (>= 121)"
 maintainer-scripts = "packaging/scripts"
 assets = [
     ["target/release/brownout", "usr/bin/", "755"],

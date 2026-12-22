@@ -11,6 +11,7 @@ use super::{Driver, DriverError};
 use crate::model::{BatteryTest, Capabilities, Command, DeviceIdentity, UpsState};
 
 pub mod fixture;
+pub mod hotplug;
 pub mod layout;
 pub mod quirk;
 #[cfg(test)]

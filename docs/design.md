@@ -127,6 +127,7 @@ flowchart LR
     poll[read every 2 s] -->|error| reopen[reopen at every poll]
     reopen --> poll
   end
+  udev[udevd] -- "hidraw events (poll now)" --> thread
   poll -- "watch channel (latest reading)" --> tokio[policy, gRPC, MQTT, metrics]
   tokio -- "mpsc channel (commands)" --> thread
 ```
@@ -149,6 +150,18 @@ the UPS at every poll, without backing off, because the `lost_on_battery_for` tr
 time that the UPS is lost. The thread accepts a reopened UPS only if its vendor ID, product ID,
 model, and serial number match the UPS that the thread read first. brownout logs each failed read
 at `WARN` with the error and the number of consecutive failures.
+
+With the `hid` driver, the thread also polls early when udev reports an event for a hidraw device.
+A task listens for these events with `tokio-udev`, logs each one at `INFO` with the action and the
+device, and asks the thread to poll at once. If the UPS was unplugged, the early poll fails and
+brownout publishes `Lost`. If the UPS was plugged in again, the early poll reopens it.
+
+The task requests a poll for every hidraw event, including events for other HID devices, because
+one extra poll is harmless.
+
+The task listens to udevd's events instead of the kernel's, because the kernel sends its event
+before udevd gives the `brownout` group access to the device. If the task can't listen, it logs a
+warning, and the thread detects an unplugged or reconnected UPS at the next regular poll.
 
 ### USB HID driver
 

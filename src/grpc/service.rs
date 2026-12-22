@@ -174,7 +174,7 @@ impl ups_server::Ups for UpsService {
         let driver_stopped = || Status::unavailable("the driver thread stopped");
         self.channels
             .commands
-            .send(thread::Request { command, reply })
+            .send(thread::Request::Command { command, reply })
             .map_err(|_| driver_stopped())?;
 
         match result.await {

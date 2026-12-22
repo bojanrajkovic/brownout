@@ -12,7 +12,7 @@ use tracing::{error, info, warn};
 
 use crate::config::{DriverConfig, Grpc, Mqtt, ServerConfig, UpsKey};
 use crate::driver::hid::quirk::Quirk;
-use crate::driver::hid::{self, quirk};
+use crate::driver::hid::{self, hotplug, quirk};
 use crate::driver::sim::{Scenario, SimDriver};
 use crate::driver::thread::{self, Handle};
 use crate::grpc::listen::{self, TlsReloader};
@@ -358,8 +358,10 @@ fn start_driver(
         DriverConfig::Hid => {
             let quirks = quirk::table(quirks);
             let open = move || hid::usb::find()?.into_driver(&quirks);
+            let handle = thread::spawn(open, poll_interval).map_err(ServerError::StartThread)?;
+            hotplug::start(handle.commands.clone());
 
-            thread::spawn(open, poll_interval).map_err(ServerError::StartThread)
+            Ok(handle)
         }
         DriverConfig::Sim { scenario: path } => {
             let text = fs::read_to_string(path).map_err(|source| ServerError::ReadScenario {

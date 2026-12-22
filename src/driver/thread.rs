@@ -12,12 +12,16 @@ use super::{Driver, DriverError};
 use crate::model::{Capabilities, Command, DeviceIdentity, Reading, Snapshot};
 use crate::telemetry;
 
-/// A command for the driver thread, and the channel on which the thread sends the command's
-/// result.
+/// A request that the driver thread handles between regular polls.
 #[derive(Debug)]
-pub struct Request {
-    pub command: Command,
-    pub reply: oneshot::Sender<Result<(), DriverError>>,
+pub enum Request {
+    /// Send `command` to the UPS, and send the command's result to `reply`.
+    Command {
+        command: Command,
+        reply: oneshot::Sender<Result<(), DriverError>>,
+    },
+    /// Poll the UPS now. The next regular poll is due one interval later.
+    Poll,
 }
 
 /// The channels that connect a driver thread to the rest of brownout.
@@ -59,19 +63,19 @@ where
         .spawn(move || {
             while publish.send(poller.poll(SystemTime::now())).is_ok() {
                 let next_poll = Instant::now() + interval;
-                // Commands run between polls, so a command never waits longer than one read.
-                // The loop ends when the next poll is due, even if more commands are waiting.
+                // The thread handles requests between polls. The loop ends when the next poll is
+                // due, even if more requests are waiting.
                 loop {
                     let wait = next_poll.saturating_duration_since(Instant::now());
                     if wait.is_zero() {
                         break;
                     }
                     match requests.recv_timeout(wait) {
-                        Ok(request) => {
+                        Ok(Request::Command { command, reply }) => {
                             // The caller may have stopped waiting for the result.
-                            let _ = request.reply.send(poller.command(request.command));
+                            let _ = reply.send(poller.command(command));
                         }
-                        Err(RecvTimeoutError::Timeout) => break,
+                        Ok(Request::Poll) | Err(RecvTimeoutError::Timeout) => break,
                         Err(RecvTimeoutError::Disconnected) => {
                             std::thread::sleep(wait);
                             break;
@@ -390,7 +394,7 @@ mod tests {
             .unwrap();
         handle
             .commands
-            .send(Request {
+            .send(Request::Command {
                 command: Command::Beeper(false),
                 reply,
             })
@@ -406,5 +410,27 @@ mod tests {
             .clone();
 
         assert!(matches!(reading, Reading::Live(_)));
+    }
+
+    #[tokio::test]
+    async fn a_poll_request_publishes_a_reading_before_the_next_regular_poll() {
+        let scenario: Scenario = LOST_FOR_10S.parse().unwrap();
+        let mut handle = spawn(
+            move || Ok(SimDriver::new(scenario.clone(), || Duration::ZERO)),
+            Duration::from_hours(1),
+        )
+        .unwrap();
+        handle
+            .readings
+            .wait_for(|reading| matches!(reading, Reading::Live(_)))
+            .await
+            .unwrap();
+
+        handle.commands.send(Request::Poll).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(10), handle.readings.changed())
+            .await
+            .expect("the thread didn't poll early")
+            .unwrap();
     }
 }

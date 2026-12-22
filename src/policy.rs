@@ -10,10 +10,9 @@ use thiserror::Error;
 
 use crate::model::{Capabilities, PowerSource, Reading};
 
-/// How many consecutive readings must show a runtime below `runtime_below` before the trigger
-/// fires. One reading isn't enough, because a UPS can report a single wrong value and a shutdown
-/// can't be cancelled.
-const LOW_RUNTIME_READINGS: u8 = 3;
+/// How long the runtime must stay below `runtime_below` before the trigger fires. One low reading
+/// isn't enough, because a UPS can report a single wrong value and a shutdown can't be cancelled.
+const LOW_RUNTIME_FOR: Duration = Duration::from_secs(3);
 
 /// The conditions that start a shutdown while the UPS is on battery. A policy has at least one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,8 +146,9 @@ enum Phase {
     Online,
     OnBattery {
         since: Instant,
-        /// Consecutive readings with a runtime below `runtime_below`.
-        low_runtime_readings: u8,
+        /// When the runtime went below `runtime_below`, or `None` if the last reported runtime
+        /// wasn't below it.
+        low_runtime_since: Option<Instant>,
         /// When the UPS stopped responding, or `None` if it's responding.
         lost_since: Option<Instant>,
     },
@@ -251,7 +251,7 @@ impl Machine {
             (Phase::Online, Some(true)) => {
                 self.phase = Phase::OnBattery {
                     since: now,
-                    low_runtime_readings: 0,
+                    low_runtime_since: None,
                     lost_since: None,
                 };
                 actions.push(Action::StateChanged {
@@ -271,7 +271,7 @@ impl Machine {
 
         let Phase::OnBattery {
             since,
-            low_runtime_readings,
+            low_runtime_since,
             lost_since,
         } = self.phase
         else {
@@ -280,27 +280,32 @@ impl Machine {
         if lost {
             self.phase = Phase::OnBattery {
                 since,
-                // Readings on either side of a gap aren't consecutive.
-                low_runtime_readings: 0,
+                // The runtime is unknown while the UPS is lost.
+                low_runtime_since: None,
                 lost_since: lost_since.or(Some(now)),
             };
             return;
         }
         let runtime = snapshot.and_then(|s| s.state.runtime);
-        let low_runtime_readings = match (self.policy.triggers.runtime_below(), runtime) {
-            (Some(threshold), Some(runtime)) if runtime < threshold => {
-                low_runtime_readings.saturating_add(1)
-            }
-            // A reading without a runtime leaves the count unchanged.
-            (Some(_), None) => low_runtime_readings,
-            _ => 0,
+        let is_low = matches!(
+            (self.policy.triggers.runtime_below(), runtime),
+            (Some(threshold), Some(runtime)) if runtime < threshold
+        );
+        let low_runtime_since = match runtime {
+            Some(_) if is_low => low_runtime_since.or(Some(now)),
+            Some(_) => None,
+            // A reading without a runtime doesn't show whether the runtime is still low.
+            None => low_runtime_since,
         };
         self.phase = Phase::OnBattery {
             since,
-            low_runtime_readings,
+            low_runtime_since,
             lost_since: None,
         };
-        if low_runtime_readings >= LOW_RUNTIME_READINGS {
+        // Only a low reading fires the trigger, so one wrong value can't fire it by itself.
+        if is_low
+            && low_runtime_since.is_some_and(|since| now.duration_since(since) >= LOW_RUNTIME_FOR)
+        {
             self.start_shutdown(Trigger::RuntimeBelow, now, actions);
         }
     }
@@ -512,31 +517,64 @@ mod tests {
     }
 
     #[test]
-    fn runtime_below_needs_three_low_readings_in_a_row() {
+    fn runtime_below_fires_when_the_runtime_stays_low_for_3_seconds() {
         let start = Instant::now();
         let mut machine = on_battery(start);
         machine.handle(Event::ClientJoined(CLIENT), start);
+        let mut low_at =
+            |seconds| machine.handle(live(PowerSource::Battery, 299), start + secs(seconds));
 
-        assert_eq!(machine.handle(live(PowerSource::Battery, 299), start), []);
-        assert_eq!(machine.handle(live(PowerSource::Battery, 299), start), []);
-        // One good reading resets the count.
-        assert_eq!(machine.handle(live(PowerSource::Battery, 300), start), []);
-        assert_eq!(machine.handle(live(PowerSource::Battery, 299), start), []);
-        assert_eq!(machine.handle(live(PowerSource::Battery, 299), start), []);
-        let actions = machine.handle(live(PowerSource::Battery, 299), start);
+        assert_eq!(low_at(10), []);
+        assert_eq!(low_at(12), []);
+        let actions = low_at(13);
 
         assert_eq!(actions[0], shutdown_started(Trigger::RuntimeBelow));
     }
 
     #[test]
-    fn the_first_on_battery_reading_counts_toward_runtime_below() {
+    fn a_burst_of_low_readings_does_not_start_a_shutdown() {
+        let start = Instant::now();
+        let mut machine = on_battery(start);
+
+        for _ in 0..10 {
+            assert_eq!(machine.handle(live(PowerSource::Battery, 299), start), []);
+        }
+    }
+
+    #[test]
+    fn a_single_low_reading_does_not_start_a_shutdown() {
+        let start = Instant::now();
+        let mut machine = on_battery(start);
+
+        machine.handle(live(PowerSource::Battery, 299), start);
+
+        assert_eq!(machine.handle(Event::Tick, start + secs(10)), []);
+        assert_eq!(machine.handle(live_without_runtime(), start + secs(10)), []);
+    }
+
+    #[test]
+    fn a_normal_runtime_restarts_the_low_runtime_timer() {
+        let start = Instant::now();
+        let mut machine = on_battery(start);
+
+        machine.handle(live(PowerSource::Battery, 299), start);
+        machine.handle(live(PowerSource::Battery, 300), start + secs(2));
+        machine.handle(live(PowerSource::Battery, 299), start + secs(4));
+
+        assert_eq!(
+            machine.handle(live(PowerSource::Battery, 299), start + secs(6)),
+            []
+        );
+    }
+
+    #[test]
+    fn the_first_on_battery_reading_starts_the_low_runtime_timer() {
         let start = Instant::now();
         let mut machine = Machine::new(policy());
         machine.handle(Event::ClientJoined(CLIENT), start);
 
         machine.handle(live(PowerSource::Battery, 10), start);
-        machine.handle(live(PowerSource::Battery, 10), start);
-        let actions = machine.handle(live(PowerSource::Battery, 10), start);
+        let actions = machine.handle(live(PowerSource::Battery, 10), start + secs(3));
 
         assert_eq!(actions[0], shutdown_started(Trigger::RuntimeBelow));
     }
@@ -546,8 +584,11 @@ mod tests {
         let start = Instant::now();
         let mut machine = Machine::new(policy());
 
-        for _ in 0..5 {
-            assert_eq!(machine.handle(live(PowerSource::Mains, 10), start), []);
+        for seconds in 0..5 {
+            assert_eq!(
+                machine.handle(live(PowerSource::Mains, 10), start + secs(seconds)),
+                []
+            );
         }
     }
 
@@ -613,28 +654,29 @@ mod tests {
     }
 
     #[test]
-    fn a_reading_without_a_runtime_does_not_reset_the_low_runtime_count() {
+    fn a_reading_without_a_runtime_does_not_restart_the_low_runtime_timer() {
         let start = Instant::now();
         let mut machine = on_battery(start);
 
         machine.handle(live(PowerSource::Battery, 299), start);
-        machine.handle(live(PowerSource::Battery, 299), start);
-        machine.handle(live_without_runtime(), start);
-        let actions = machine.handle(live(PowerSource::Battery, 299), start);
+        machine.handle(live_without_runtime(), start + secs(2));
+        let actions = machine.handle(live(PowerSource::Battery, 299), start + secs(4));
 
         assert_eq!(actions[0], shutdown_started(Trigger::RuntimeBelow));
     }
 
     #[test]
-    fn losing_the_ups_resets_the_low_runtime_count() {
+    fn losing_the_ups_restarts_the_low_runtime_timer() {
         let start = Instant::now();
         let mut machine = on_battery(start);
 
         machine.handle(live(PowerSource::Battery, 299), start);
-        machine.handle(live(PowerSource::Battery, 299), start);
-        machine.handle(lost(), start);
+        machine.handle(lost(), start + secs(2));
 
-        assert_eq!(machine.handle(live(PowerSource::Battery, 299), start), []);
+        assert_eq!(
+            machine.handle(live(PowerSource::Battery, 299), start + secs(4)),
+            []
+        );
     }
 
     #[test]
@@ -888,12 +930,15 @@ mod tests {
         struct Model {
             on_battery_since: Option<Instant>,
             lost_since: Option<Instant>,
-            low_runtime_readings: u8,
+            low_runtime_since: Option<Instant>,
+            /// Whether the latest step was a reading with a low runtime.
+            runtime_is_low: bool,
             clients: BTreeSet<ClientId>,
         }
 
         impl Model {
             fn apply(&mut self, step: &Step, now: Instant) {
+                self.runtime_is_low = false;
                 let known_source = match *step {
                     Step::Live { on_battery, .. } => Some(on_battery),
                     Step::Lost { last_on_battery } => last_on_battery,
@@ -925,13 +970,16 @@ mod tests {
                 if let Step::Live { runtime, .. } = *step {
                     self.lost_since = None;
                     match runtime {
-                        Some(runtime) if runtime < 300 => self.low_runtime_readings += 1,
-                        Some(_) => self.low_runtime_readings = 0,
+                        Some(runtime) if runtime < 300 => {
+                            self.runtime_is_low = true;
+                            self.low_runtime_since.get_or_insert(now);
+                        }
+                        Some(_) => self.low_runtime_since = None,
                         None => {}
                     }
                 } else {
                     self.lost_since.get_or_insert(now);
-                    self.low_runtime_readings = 0;
+                    self.low_runtime_since = None;
                 }
             }
 
@@ -944,7 +992,7 @@ mod tests {
                 if elapsed(self.on_battery_since, 120) {
                     due.push(Trigger::OnBatteryFor);
                 }
-                if self.low_runtime_readings >= 3 {
+                if self.runtime_is_low && elapsed(self.low_runtime_since, 3) {
                     due.push(Trigger::RuntimeBelow);
                 }
                 if elapsed(self.lost_since, 30) {

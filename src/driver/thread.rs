@@ -61,7 +61,14 @@ where
     std::thread::Builder::new()
         .name("driver".to_owned())
         .spawn(move || {
+            // The commands that were queued behind a poll request. The thread runs them after the
+            // poll, because the poll can reopen a lost UPS.
+            let mut waiting: Vec<(Command, oneshot::Sender<_>)> = Vec::new();
             while publish.send(poller.poll(SystemTime::now())).is_ok() {
+                for (command, reply) in waiting.drain(..) {
+                    // The caller may have stopped waiting for the result.
+                    let _ = reply.send(poller.command(command));
+                }
                 let next_poll = Instant::now() + interval;
                 // The thread handles requests between polls. The loop ends when the next poll is
                 // due, even if more requests are waiting.
@@ -72,10 +79,20 @@ where
                     }
                     match requests.recv_timeout(wait) {
                         Ok(Request::Command { command, reply }) => {
-                            // The caller may have stopped waiting for the result.
                             let _ = reply.send(poller.command(command));
                         }
-                        Ok(Request::Poll) | Err(RecvTimeoutError::Timeout) => break,
+                        Ok(Request::Poll) => {
+                            // The thread polls once for all of the queued poll requests, so it
+                            // collects only the commands.
+                            waiting.extend(requests.try_iter().filter_map(
+                                |request| match request {
+                                    Request::Command { command, reply } => Some((command, reply)),
+                                    Request::Poll => None,
+                                },
+                            ));
+                            break;
+                        }
+                        Err(RecvTimeoutError::Timeout) => break,
                         Err(RecvTimeoutError::Disconnected) => {
                             std::thread::sleep(wait);
                             break;
@@ -432,5 +449,62 @@ mod tests {
             .await
             .expect("the thread didn't poll early")
             .unwrap();
+    }
+
+    /// A simulated UPS that counts its reads. Each read waits until the test drops the sender of
+    /// `gate`.
+    struct GatedUps {
+        ups: Sim,
+        gate: mpsc::Receiver<()>,
+        reads: Arc<AtomicU64>,
+    }
+
+    impl Driver for GatedUps {
+        fn identity(&self) -> &DeviceIdentity {
+            self.ups.identity()
+        }
+
+        fn read(&mut self) -> Result<UpsState, DriverError> {
+            let _ = self.gate.recv();
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.ups.read()
+        }
+
+        fn command(&mut self, command: Command) -> Result<(), DriverError> {
+            self.ups.command(command)
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            self.ups.capabilities()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_command_waits_for_one_poll_when_several_poll_requests_are_queued() {
+        let (open_gate, gate) = mpsc::channel();
+        let reads = Arc::new(AtomicU64::new(0));
+        let mut ups = Some(GatedUps {
+            ups: SimDriver::new(LOST_FOR_10S.parse().unwrap(), Box::new(|| Duration::ZERO)),
+            gate,
+            reads: Arc::clone(&reads),
+        });
+        let handle = spawn(move || Ok(ups.take().unwrap()), Duration::from_hours(1)).unwrap();
+
+        // The first read is still waiting, so all of these requests are queued behind it.
+        for _ in 0..8 {
+            handle.commands.send(Request::Poll).unwrap();
+        }
+        let (reply, result) = oneshot::channel();
+        handle
+            .commands
+            .send(Request::Command {
+                command: Command::Beeper(false),
+                reply,
+            })
+            .unwrap();
+        drop(open_gate);
+        result.await.unwrap().unwrap();
+
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
     }
 }

@@ -350,8 +350,11 @@ At least one of `on_battery_for` and `runtime_below` is required. `lost_on_batte
 to 30 seconds. `client_grace` and `outlet_off_after` are required. Only `client_grace` may be zero.
 brownout protects the triggers against bad UPS data in three ways:
 
-- `runtime_below` fires only after three consecutive readings below the threshold, because a UPS
-  can report one wrong value and a shutdown can't be cancelled.
+- `runtime_below` fires when a reading is below the threshold and the runtime first went below it at
+  least 3 seconds earlier. One low reading isn't enough, because a UPS can report a single wrong
+  value and a shutdown can't be cancelled. The timer restarts if the UPS reports a normal runtime or
+  stops responding. Because the policy measures time, a burst of readings can't fire the trigger
+  early.
 - brownout exits at its first reading if the UPS can't report a value that a configured trigger
   needs, such as runtime for `runtime_below`. brownout checks whether the UPS returned the report
   that contains the value, not the value itself. A UPS whose quirk treats a zero runtime as

@@ -291,7 +291,10 @@ async fn run(
 /// Sends `command` to the driver thread, and logs the result that the UPS returns.
 fn send(commands: &std_mpsc::Sender<thread::Request>, command: Command) {
     let (reply, result) = oneshot::channel();
-    if commands.send(thread::Request { command, reply }).is_err() {
+    if commands
+        .send(thread::Request::Command { command, reply })
+        .is_err()
+    {
         warn!(
             ?command,
             "the driver thread stopped, so the command from MQTT is lost"

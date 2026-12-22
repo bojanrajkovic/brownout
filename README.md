@@ -29,8 +29,16 @@ policy, gRPC API, MQTT output, telemetry, and packaging.
 
 ## Building
 
-The build needs Rust and `protoc`, the Protocol Buffers compiler. [mise](https://mise.jdx.dev)
-installs the versions that `mise.toml` pins:
+The build needs:
+
+- Rust
+- `protoc`, the Protocol Buffers compiler
+- `pkg-config`
+- the libudev headers, which are in `libudev-dev` on Debian and Ubuntu, and in `systemd-devel` on
+  Fedora
+
+Install `pkg-config` and the headers with your distribution's package manager.
+[mise](https://mise.jdx.dev) installs the versions of Rust and `protoc` that `mise.toml` pins:
 
 ```sh
 mise install

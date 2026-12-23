@@ -44,7 +44,7 @@ tracing-subscriber = "0.3.24"
 # tokio-udev's event stream can move between Tokio's threads only with this crate's `send` feature.
 udev = { version = "0.9.3", features = ["send"] }
 x509-parser = "0.18.1"
-zbus = { version = "6.7.0", default-features = false, features = ["tokio"] }
+zbus = { version = "6.8.0", default-features = false, features = ["tokio"] }
 zbus_systemd = { version = "0.26201.0", features = ["login1"] }
 
 [lints.rust]

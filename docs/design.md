@@ -355,7 +355,7 @@ The server's policy decides when to shut down:
 on_battery_for      = "120s" # trigger: on battery this long
 runtime_below       = "300s" # trigger: reported runtime below this
 lost_on_battery_for = "30s"  # trigger: UPS lost this long, and its last reading was on battery
-client_grace        = "90s"  # longest wait for clients to disconnect
+client_grace        = "90s"  # longest wait for each group's clients to disconnect
 outlet_off_after    = "60s"  # delay between the outlet command and the UPS cutting its outlets
 ```
 
@@ -375,6 +375,42 @@ brownout protects the triggers against bad UPS data in three ways:
 - The policy ignores the UPS's own low-battery flag, because some UPSes set it wrongly. brownout
   still reports the flag in its telemetry.
 
+### Shutdown order
+
+By default, all clients shut down at the same time, and the server powers itself off after them. To
+make some hosts wait for others, put the clients into named groups and list the groups in `order`:
+
+```toml
+[shutdown]
+order = ["apps", "databases"]
+
+[shutdown.groups.apps]
+clients = ["app-1.example.internal", "app-2.example.internal"]
+
+[shutdown.groups.databases]
+clients = ["db.example.internal"]
+```
+
+Identify each client by a DNS name from its certificate, as in `[grpc.clients]`. The server tells
+the `apps` clients to shut down and waits until they all disconnect or `client_grace` runs out. It
+then shuts down the `databases` clients, with a new `client_grace`, and powers itself off last.
+
+- **`client_grace` applies to each group separately.** With two groups and a `client_grace` of 90
+  seconds, the server can wait 3 minutes before it powers itself off. Set `runtime_below` high
+  enough to cover every group's wait and the server's own shutdown.
+- **A client that doesn't disconnect delays only its own group.** The server logs a warning when
+  `client_grace` runs out, and doesn't wait for that client again.
+- **The server skips a group that has no connected clients.**
+- **A client in no group shuts down with the first group.**
+- **A client whose certificate has names in several groups shuts down with the last of them.**
+  Shutting a host down too late is safer than shutting it down while other hosts still depend on it.
+
+At startup, brownout rejects a config with any of these problems:
+
+- `order` doesn't list each group exactly once.
+- A client is in two groups.
+- A client in a group lacks the `read` or `shutdown` permission in `[grpc.clients]`.
+
 ### State machine
 
 ```mermaid
@@ -382,8 +418,11 @@ stateDiagram-v2
   Online --> OnBattery: on battery
   OnBattery --> Online: mains returns
   OnBattery --> ShuttingDown: a trigger fires
-  ShuttingDown --> PoweringOff: all clients disconnected, or client_grace elapsed
+  ShuttingDown --> ShuttingDown: the group finished, and a later group has clients
+  ShuttingDown --> PoweringOff: the last group finished
 ```
+
+A group finishes when all its clients have disconnected, or when `client_grace` runs out.
 
 The policy is a pure state machine in the "sans-IO" style. It takes events and returns actions,
 and the caller performs the I/O:
@@ -394,9 +433,10 @@ impl Machine {
 }
 ```
 
-- Events: `Reading`, `Tick`, `ClientJoined(id)`, and `ClientLeft(id)`. A client joins when it
-  connects and asks for shutdown orders.
-- Actions: `StateChanged`, `WriteKillPowerFlag`, `OrderShutdown(id)`, and `PowerOffSelf`.
+- Events: `Reading`, `Tick`, `ClientJoined`, and `ClientLeft`. A client joins when it connects and
+  asks for shutdown orders. `ClientJoined` includes the client's group.
+- Actions: `StateChanged`, `WriteKillPowerFlag`, `OrderShutdown`, `ClientTimedOut`, and
+  `PowerOffSelf`.
 
 The caller passes the current time, so tests drive the machine with plain `Instant` values.
 
@@ -415,11 +455,13 @@ sequenceDiagram
   participant S as server
   participant C as client
   participant U as UPS
-  S->>S: write /run/brownout/killpower
-  S->>C: ShutdownOrder (gRPC stream)
-  C->>C: logind PowerOff
-  Note over C: systemd stops the host's other units
-  C--xS: brownout stops last, and its stream closes
+  loop each group in order
+    S->>S: write /run/brownout/killpower
+    S->>C: ShutdownOrder (gRPC stream)
+    C->>C: logind PowerOff
+    Note over C: systemd stops the host's other units
+    C--xS: brownout stops last, and its stream closes
+  end
   S->>S: logind PowerOff
   Note over S: systemd stops services, unmounts filesystems
   S->>U: shutdown hook: brownout kill-power
@@ -429,10 +471,11 @@ sequenceDiagram
 - **A client disconnects after its host's other units have stopped.** When systemd asks brownout to
   stop, the client reads systemd's job list over D-Bus twice a second. When no other unit is
   stopping, the client exits and its stream closes. The host's services therefore no longer need the
-  server. The network and D-Bus stay up while the client waits, because systemd stops them only
-  after brownout. If the client can't read the job list, it exits immediately.
+  server or the hosts in later groups. The network and D-Bus stay up while the client waits, because
+  systemd stops them only after brownout. If the client can't read the job list, it exits
+  immediately.
 - **`client_grace` limits the wait.** A client whose services take longer than `client_grace` to
-  stop is still shutting down when the server powers off. The outlet delay gives that client more
+  stop is still shutting down when the server moves on. The outlet delay gives that client more
   time before the UPS cuts power. systemd kills brownout if it's still waiting after 10 minutes.
 - **Powering off uses logind over D-Bus.** brownout calls
   `org.freedesktop.login1.Manager.PowerOffWithFlags` through `zbus` and `zbus_systemd`, with the
@@ -442,17 +485,21 @@ sequenceDiagram
   brownout then falls back to `PowerOff`. After any other error, brownout retries the call
   with the flag. A polkit rule lets the `brownout` user power off even while other users are
   logged in or a program holds a block inhibitor.
-- **The flag file records that a shutdown has started.** On entering `ShuttingDown`, the server
-  writes these values to `/run/brownout/killpower`:
+- **The flag file records that a shutdown has started.** When the shutdown reaches a group, the
+  server writes these values to `/run/brownout/killpower`:
 
   - the device identity
   - the outlet delay
   - whether the UPS can cut its outlets
+  - the group's name
 
-  If brownout restarts and finds the file, it resumes `ShuttingDown`. Booting clears
-  `/run`, so the file is gone when the hosts come back up.
-- **Late clients still receive the order.** The server sends `ShutdownOrder` to every client that
-  asks for shutdown orders and connects while the server is in `ShuttingDown`.
+  If brownout restarts and finds the file, it resumes `ShuttingDown` from that group and restarts
+  the group's `client_grace`. If the config no longer has that group, the shutdown starts again from
+  the first group. Booting clears `/run`, so the file is gone when the hosts come back up.
+- **Late clients still receive the order.** A client can connect after the shutdown has
+  reached the client's group. The server then sends `ShutdownOrder` immediately, and waits for the
+  client along with the current group. If the shutdown hasn't reached the client's group, the server
+  sends the order when that group's turn comes.
 - **brownout sends the outlet command last.** The packaged systemd shutdown hook runs after every
   service has stopped and most filesystems are unmounted. systemd keeps `/run` and the root
   filesystem available to hooks. If the flag file exists, the hook runs
@@ -891,9 +938,9 @@ Integration tests in `tests/` use shared helpers:
 - `insta` snapshots check the discovery message and the state JSON.
 - `proptest` property tests generate inputs for the code whose rules are simple to state and easy
   to get wrong:
-  - One runs the shutdown state machine and a small model of the shutdown rules over the same
-    event sequences. It checks that the machine starts a shutdown when the model has a trigger
-    due.
+  - Two run the shutdown state machine and a small model of the shutdown rules over the same event
+    sequences. One checks that the machine starts a shutdown when a trigger is due in the
+    model. The other checks that the machine shuts the groups down one at a time, in order.
   - Others pass the HID driver random bytes, damaged copies of a recorded descriptor, and random
     reports, and check that the driver returns.
   - One writes a shutdown delay to a generated field and reads it back.

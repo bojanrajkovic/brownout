@@ -10,7 +10,7 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::{mpsc, watch};
 use tracing::{error, info, warn};
 
-use crate::config::{DriverConfig, Grpc, Mqtt, ServerConfig, UpsKey};
+use crate::config::{DriverConfig, Grpc, Mqtt, ServerConfig, Shutdown, ShutdownOrder, UpsKey};
 use crate::driver::hid::quirk::Quirk;
 use crate::driver::hid::{self, hotplug, quirk};
 use crate::driver::sim::{Scenario, SimDriver};
@@ -19,8 +19,10 @@ use crate::grpc::listen::{self, TlsReloader};
 use crate::grpc::service::{Channels, ClientEvent, UpsService};
 use crate::model::{Capabilities, DeviceIdentity};
 use crate::mqtt;
-use crate::policy::{Action, Event, Machine, MissingReading, ShutdownPolicy, State, Trigger};
-use crate::shutdown::{Host, KillPowerFlag};
+use crate::policy::{
+    Action, ClientId, Event, Machine, MissingReading, ShutdownPolicy, State, Trigger,
+};
+use crate::shutdown::{Host, KillPowerFlag, StartedShutdown};
 use crate::telemetry;
 
 /// The longest time between two checks of the policy's timers.
@@ -77,7 +79,11 @@ pub async fn run(
     options: Options,
     mut host: impl Host,
 ) -> Result<(), ServerError> {
-    let policy = config.shutdown.policy;
+    let Shutdown {
+        policy,
+        outlet_off_after,
+        order: shutdown_order,
+    } = config.shutdown;
     let Handle {
         mut readings,
         commands,
@@ -86,12 +92,7 @@ pub async fn run(
 
     telemetry::observe_ups(&config.ups_key, &readings);
 
-    let mut machine = if host.shutdown_in_progress() {
-        warn!("resuming the shutdown that an earlier brownout process started");
-        Machine::resume_shutdown(policy.clone(), Instant::now())
-    } else {
-        Machine::new(policy.clone())
-    };
+    let mut machine = start_machine(policy.clone(), &shutdown_order, host.started_shutdown());
     let mut tick = tokio::time::interval(options.poll_interval.min(MAX_TICK));
     let mut identity = None;
 
@@ -133,10 +134,9 @@ pub async fn run(
             // The service holds a sender for as long as the server runs, so `recv` never returns
             // `None`.
             Some(client) = clients.recv() => match client {
-                ClientEvent::Joined { id, order } => {
-                    info!(client = ?id, "a client asked for shutdown orders");
+                ClientEvent::Joined { id, dns_names, order } => {
                     orders.insert(id, order);
-                    Event::ClientJoined(id)
+                    client_joined(id, &dns_names, &shutdown_order)
                 }
                 ClientEvent::Left(id) => {
                     info!(client = ?id, "a client disconnected");
@@ -155,11 +155,12 @@ pub async fn run(
                     policy_state
                         .send_replace((state, shutdown_trigger(state, trigger, started_by)));
                 }
-                Action::WriteKillPowerFlag => write_kill_power_flag(
+                Action::WriteKillPowerFlag(group) => write_kill_power_flag(
                     &mut host,
-                    config.shutdown.outlet_off_after,
+                    outlet_off_after,
                     identity.as_ref(),
                     capabilities.get(),
+                    shutdown_order.name(group),
                 ),
                 Action::OrderShutdown(client) => {
                     info!(?client, "ordering a client to shut down");
@@ -167,6 +168,12 @@ pub async fn run(
                         // The client may have disconnected since it joined.
                         let _ = order.send(());
                     }
+                }
+                Action::ClientTimedOut(client) => {
+                    warn!(
+                        ?client,
+                        "a client was still connected when `client_grace` ran out"
+                    );
                 }
                 Action::PowerOffSelf => {
                     // The exporter sends metrics on a timer, and the host may be off before the
@@ -180,6 +187,39 @@ pub async fn run(
             }
         }
     }
+}
+
+/// Builds the policy's state machine. If an earlier process started a shutdown, the machine
+/// continues it from the group that the shutdown had reached.
+fn start_machine(
+    policy: ShutdownPolicy,
+    order: &ShutdownOrder,
+    started: Option<StartedShutdown>,
+) -> Machine {
+    let Some(StartedShutdown { group }) = started else {
+        return Machine::new(policy);
+    };
+    warn!(
+        group,
+        "resuming the shutdown that an earlier brownout process started"
+    );
+    // If the config no longer has the group, the shutdown starts again from the first group.
+    let group = group.and_then(|name| order.find(&name));
+
+    Machine::resume_shutdown(policy, group.unwrap_or_default(), Instant::now())
+}
+
+/// Finds the shutdown group of a client that asked for shutdown orders.
+fn client_joined(client: ClientId, dns_names: &[String], order: &ShutdownOrder) -> Event {
+    let group = order.group_of(dns_names);
+    info!(
+        ?client,
+        ?dns_names,
+        group = order.name(group),
+        "a client asked for shutdown orders"
+    );
+
+    Event::ClientJoined { client, group }
 }
 
 /// Starts the task that publishes the UPS's state to the broker in `mqtt`.
@@ -301,19 +341,23 @@ fn write_kill_power_flag(
     outlet_off_after: Duration,
     identity: Option<&DeviceIdentity>,
     capabilities: Option<&Capabilities>,
+    group: Option<&str>,
 ) {
     let Some(identity) = identity else {
-        // The policy starts a shutdown only after a reading with a snapshot.
-        error!("no reading has identified the UPS, so the kill-power flag is missing");
+        // A resumed shutdown can reach another group before the first reading. The flag from the
+        // earlier process then stays in place.
+        error!("no reading has identified the UPS, so brownout can't write the kill-power flag");
         return;
     };
 
+    info!(group, "the shutdown reached a group");
     host.write_kill_power_flag(&KillPowerFlag {
         outlet_off_after,
         identity: identity.clone(),
         // The driver thread sets the capabilities before it publishes a snapshot, so they're
         // missing only if no reading has identified the UPS.
         can_cut_outlets: capabilities.is_none_or(|capabilities| capabilities.can_cut_outlets),
+        group: group.map(str::to_owned),
     });
 }
 
@@ -408,8 +452,8 @@ mod tests {
     struct FlagHost(Vec<KillPowerFlag>);
 
     impl Host for FlagHost {
-        fn shutdown_in_progress(&self) -> bool {
-            false
+        fn started_shutdown(&self) -> Option<StartedShutdown> {
+            None
         }
 
         fn write_kill_power_flag(&mut self, flag: &KillPowerFlag) {
@@ -438,6 +482,7 @@ mod tests {
             Duration::from_mins(1),
             Some(&identity),
             Some(&capabilities),
+            Some("databases"),
         );
 
         assert_eq!(
@@ -446,6 +491,7 @@ mod tests {
                 outlet_off_after: Duration::from_mins(1),
                 identity,
                 can_cut_outlets: false,
+                group: Some("databases".to_owned()),
             }]
         );
     }

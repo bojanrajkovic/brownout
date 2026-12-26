@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use brownout::shutdown::{Host, KillPowerFlag};
+use brownout::shutdown::{Host, KillPowerFlag, StartedShutdown};
 
 /// One action that the server took on the host.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,12 +15,12 @@ pub enum Step {
 #[derive(Clone, Default)]
 pub struct RecordingHost {
     pub steps: Arc<Mutex<Vec<Step>>>,
-    pub shutdown_in_progress: bool,
+    pub started_shutdown: Option<StartedShutdown>,
 }
 
 impl Host for RecordingHost {
-    fn shutdown_in_progress(&self) -> bool {
-        self.shutdown_in_progress
+    fn started_shutdown(&self) -> Option<StartedShutdown> {
+        self.started_shutdown.clone()
     }
 
     fn write_kill_power_flag(&mut self, flag: &KillPowerFlag) {

@@ -37,6 +37,10 @@ pub struct KillPowerFlag {
     /// field, so a missing field reads as `true`.
     #[serde(default = "can_cut_outlets_by_default")]
     pub can_cut_outlets: bool,
+    /// The name of the shutdown group that the shutdown has reached. It's `None` if the
+    /// config has no groups, or if an older server wrote the flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 
 fn can_cut_outlets_by_default() -> bool {
@@ -152,13 +156,20 @@ pub enum KillPowerError {
     Driver(#[from] DriverError),
 }
 
+/// A shutdown that an earlier brownout process started and that hasn't finished.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartedShutdown {
+    /// The name of the shutdown group that the shutdown had reached, if the kill-power flag has
+    /// one.
+    pub group: Option<String>,
+}
+
 /// What the shutdown policy does to the host that brownout runs on.
 ///
 /// Each method logs a failure instead of returning it, because a failed action must not stop the
 /// shutdown.
 pub trait Host: Send {
-    /// Returns `true` if an earlier brownout process started a shutdown that hasn't finished.
-    fn shutdown_in_progress(&self) -> bool;
+    fn started_shutdown(&self) -> Option<StartedShutdown>;
 
     fn write_kill_power_flag(&mut self, flag: &KillPowerFlag);
 
@@ -173,11 +184,23 @@ pub struct LocalHost {
 }
 
 impl Host for LocalHost {
-    fn shutdown_in_progress(&self) -> bool {
+    fn started_shutdown(&self) -> Option<StartedShutdown> {
         let path = &self.kill_power_flag;
-        path.try_exists().unwrap_or_else(|error| {
+        let exists = path.try_exists().unwrap_or_else(|error| {
             error!(path = %path.display(), %error, "can't check for the kill-power flag");
             false
+        });
+
+        exists.then(|| match KillPowerFlag::read(path) {
+            Ok(flag) => StartedShutdown { group: flag.group },
+            Err(error) => {
+                // The file shows that a shutdown started, even if its contents are damaged.
+                error!(
+                    error = &error as &dyn std::error::Error,
+                    "can't read the group from the kill-power flag"
+                );
+                StartedShutdown { group: None }
+            }
         })
     }
 
@@ -323,8 +346,8 @@ fn still_stopping(jobs: Vec<Job>, own_unit: &OwnedObjectPath) -> Vec<String> {
 pub struct DryRunHost;
 
 impl Host for DryRunHost {
-    fn shutdown_in_progress(&self) -> bool {
-        false
+    fn started_shutdown(&self) -> Option<StartedShutdown> {
+        None
     }
 
     fn write_kill_power_flag(&mut self, flag: &KillPowerFlag) {
@@ -360,6 +383,7 @@ mod tests {
                 serial: None,
             },
             can_cut_outlets: true,
+            group: None,
         };
 
         flag.write(&path).unwrap();
@@ -399,11 +423,39 @@ mod tests {
         assert_eq!(units, ["app"]);
     }
 
+    #[test]
+    fn a_started_shutdown_has_the_group_from_the_flag() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut host = LocalHost {
+            kill_power_flag: directory.path().join("killpower"),
+        };
+        assert_eq!(host.started_shutdown(), None);
+
+        host.write_kill_power_flag(&KillPowerFlag {
+            group: Some("databases".to_owned()),
+            ..flag()
+        });
+        assert_eq!(
+            host.started_shutdown(),
+            Some(StartedShutdown {
+                group: Some("databases".to_owned())
+            })
+        );
+
+        // A flag that brownout can't read still means that a shutdown started.
+        fs::write(&host.kill_power_flag, "damaged").unwrap();
+        assert_eq!(
+            host.started_shutdown(),
+            Some(StartedShutdown { group: None })
+        );
+    }
+
     fn flag() -> KillPowerFlag {
         KillPowerFlag {
             outlet_off_after: Duration::from_mins(1),
             identity: identity("CP1500PFCLCD"),
             can_cut_outlets: true,
+            group: None,
         }
     }
 

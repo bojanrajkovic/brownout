@@ -506,6 +506,8 @@ struct ShutdownGroup {
     name: String,
     /// The normalized DNS names of the group's clients.
     clients: BTreeSet<String>,
+    /// The time on battery after which the group shuts down early.
+    on_battery_for: Option<Duration>,
 }
 
 impl ShutdownOrder {
@@ -526,7 +528,15 @@ impl ShutdownOrder {
                     return Err(Invalid::ClientInTwoGroups(client.clone()));
                 }
             }
-            ordered.push(ShutdownGroup { name, clients });
+            let on_battery_for = group.on_battery_for;
+            if on_battery_for.is_some_and(|limit| limit.is_zero()) {
+                return Err(Invalid::Zero("on_battery_for"));
+            }
+            ordered.push(ShutdownGroup {
+                name,
+                clients,
+                on_battery_for,
+            });
         }
 
         match groups.into_keys().next() {
@@ -550,23 +560,52 @@ impl ShutdownOrder {
     }
 
     /// Returns the group of a client whose certificate has these DNS names. If the names are in
-    /// several groups, the client shuts down with the last one, because a host that shuts down too
-    /// early can break the hosts that depend on it. A client in no group shuts down with the first.
+    /// several groups, returns the group that shuts down last, because a host that shuts down too
+    /// early can break the hosts that depend on it. Treats a group without `on_battery_for` as
+    /// shutting down after every group that has it. Returns `None` for a client in no group.
     #[must_use]
-    pub fn group_of(&self, dns_names: &[String]) -> Group {
+    pub fn group_of(&self, dns_names: &[String]) -> Option<Group> {
         let names: Vec<String> = dns_names.iter().map(|name| normalize(name)).collect();
-        let position = self
-            .0
-            .iter()
-            .rposition(|group| group.clients.iter().any(|client| names.contains(client)));
 
-        position.map_or_default(Group)
+        self.0
+            .iter()
+            .enumerate()
+            .filter(|(_, group)| group.clients.iter().any(|client| names.contains(client)))
+            .max_by_key(|&(index, group)| {
+                (group.on_battery_for.is_none(), group.on_battery_for, index)
+            })
+            .map(|(index, _)| Group(index))
     }
 
-    /// Returns the name of `group`, or `None` if the config has no groups.
+    /// Returns the `on_battery_for` time of each group that shuts down early.
+    fn early(&self) -> BTreeMap<Group, Duration> {
+        self.0
+            .iter()
+            .enumerate()
+            .filter_map(|(index, group)| Some((Group(index), group.on_battery_for?)))
+            .collect()
+    }
+
+    /// Returns the name of `group`, or `None` if `group` is after the last group. If the
+    /// config has no groups, `name` always returns `None`.
     #[must_use]
     pub fn name(&self, group: Group) -> Option<&str> {
         self.0.get(group.0).map(|group| group.name.as_str())
+    }
+
+    /// Returns the name of each group in `groups`. Skips the position after the last group, which
+    /// has no name.
+    pub fn names(&self, groups: impl Iterator<Item = Group>) -> Vec<String> {
+        groups
+            .filter_map(|group| self.name(group))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Returns the position after the last group.
+    #[must_use]
+    pub fn after_last_group(&self) -> Group {
+        Group(self.0.len())
     }
 
     /// Returns the group called `name`.
@@ -584,6 +623,8 @@ impl ShutdownOrder {
 #[serde(deny_unknown_fields)]
 struct RawGroup {
     clients: Vec<String>,
+    #[serde(default, with = "humantime_serde")]
+    on_battery_for: Option<Duration>,
 }
 
 #[derive(Deserialize)]
@@ -637,14 +678,17 @@ impl TryFrom<RawShutdown> for Shutdown {
             (None, None) => return Err(Invalid::NoTrigger),
         };
 
+        let order = ShutdownOrder::new(raw.order, raw.groups)?;
+
         Ok(Self {
             policy: ShutdownPolicy {
                 triggers,
                 lost_on_battery_for: raw.lost_on_battery_for,
                 client_grace: raw.client_grace,
+                early: order.early(),
             },
             outlet_off_after: raw.outlet_off_after,
-            order: ShutdownOrder::new(raw.order, raw.groups)?,
+            order,
         })
     }
 }
@@ -702,6 +746,7 @@ mod tests {
                         },
                         lost_on_battery_for: secs(30),
                         client_grace: secs(90),
+                        early: BTreeMap::new(),
                     },
                     outlet_off_after: secs(60),
                     order: ShutdownOrder::default(),
@@ -807,17 +852,16 @@ mod tests {
         let order = parse_groups(r#"["lab", "databases"]"#, LAB).unwrap();
         let group_of = |names: &[&str]| {
             let names: Vec<String> = names.iter().map(|&name| name.to_owned()).collect();
-            order.name(order.group_of(&names)).unwrap().to_owned()
+            order.group_of(&names).and_then(|group| order.name(group))
         };
 
-        assert_eq!(group_of(&["lab-1.example.internal"]), "lab");
-        assert_eq!(group_of(&["DB.example.internal"]), "databases");
-        // A client in no group shuts down with the first group.
-        assert_eq!(group_of(&["other.example.internal"]), "lab");
+        assert_eq!(group_of(&["lab-1.example.internal"]), Some("lab"));
+        assert_eq!(group_of(&["DB.example.internal"]), Some("databases"));
+        assert_eq!(group_of(&["other.example.internal"]), None);
         // A client whose names are in two groups shuts down with the later one.
         assert_eq!(
             group_of(&["db.example.internal", "lab-1.example.internal"]),
-            "databases"
+            Some("databases")
         );
     }
 
@@ -860,6 +904,61 @@ mod tests {
                 )
             );
         }
+    }
+
+    /// Parses a file whose groups have these `on_battery_for` lines, and returns the policy's early
+    /// timers.
+    fn parse_early(lab: &str, databases: &str) -> Result<BTreeMap<Group, Duration>, String> {
+        let groups = format!(
+            r#"
+            order = ["lab", "databases"]
+
+            [shutdown.groups.lab]
+            clients = []
+            {lab}
+
+            [shutdown.groups.databases]
+            clients = []
+            {databases}
+            "#
+        );
+
+        parse(&[UPS, SHUTDOWN, &groups])
+            .map(|config| config.shutdown.policy.early)
+            .map_err(|error| error.message().to_owned())
+    }
+
+    #[test]
+    fn any_group_can_shut_down_early() {
+        let thirty = r#"on_battery_for = "30s""#;
+        let sixty = r#"on_battery_for = "60s""#;
+
+        assert_eq!(
+            parse_early("", thirty),
+            Ok(BTreeMap::from([(Group(1), secs(30))]))
+        );
+        assert_eq!(
+            parse_early(sixty, thirty),
+            Ok(BTreeMap::from([(Group(0), secs(60)), (Group(1), secs(30))]))
+        );
+    }
+
+    #[test]
+    fn a_client_with_names_in_several_groups_belongs_to_the_group_that_shuts_down_last() {
+        let group_of = |apps: Option<Duration>, lab: Option<Duration>| {
+            let group = |name: &str, on_battery_for| ShutdownGroup {
+                name: name.to_owned(),
+                clients: BTreeSet::from([name.to_owned()]),
+                on_battery_for,
+            };
+            let order = ShutdownOrder(vec![group("apps", apps), group("lab", lab)]);
+            order.group_of(&["apps".to_owned(), "lab".to_owned()])
+        };
+
+        assert_eq!(group_of(None, None), Some(Group(1)));
+        assert_eq!(group_of(None, Some(secs(30))), Some(Group(0)));
+        assert_eq!(group_of(Some(secs(60)), Some(secs(30))), Some(Group(0)));
+        assert_eq!(group_of(Some(secs(30)), Some(secs(30))), Some(Group(1)));
     }
 
     #[test]

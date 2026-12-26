@@ -418,17 +418,22 @@ sequenceDiagram
   S->>S: write /run/brownout/killpower
   S->>C: ShutdownOrder (gRPC stream)
   C->>C: logind PowerOff
-  C--xS: stream closes as systemd stops brownout
+  Note over C: systemd stops the host's other units
+  C--xS: brownout stops last, and its stream closes
   S->>S: logind PowerOff
   Note over S: systemd stops services, unmounts filesystems
   S->>U: shutdown hook: brownout kill-power
   Note over U: cuts outlets after outlet_off_after, restores them when mains returns
 ```
 
-- **Client disconnects mean "shutting down".** systemd stops the brownout client early in the
-  client's shutdown, so its stream closes within seconds. Clients and the server therefore shut
-  down in parallel. The outlet delay lets a client that shuts down more slowly than the server
-  finish before the UPS cuts power.
+- **A client disconnects after its host's other units have stopped.** When systemd asks brownout to
+  stop, the client reads systemd's job list over D-Bus twice a second. When no other unit is
+  stopping, the client exits and its stream closes. The host's services therefore no longer need the
+  server. The network and D-Bus stay up while the client waits, because systemd stops them only
+  after brownout. If the client can't read the job list, it exits immediately.
+- **`client_grace` limits the wait.** A client whose services take longer than `client_grace` to
+  stop is still shutting down when the server powers off. The outlet delay gives that client more
+  time before the UPS cuts power. systemd kills brownout if it's still waiting after 10 minutes.
 - **Powering off uses logind over D-Bus.** brownout calls
   `org.freedesktop.login1.Manager.PowerOffWithFlags` through `zbus` and `zbus_systemd`, with the
   flag that skips block inhibitors. logind emits `PrepareForShutdown` and still waits for delay
@@ -438,9 +443,14 @@ sequenceDiagram
   with the flag. A polkit rule lets the `brownout` user power off even while other users are
   logged in or a program holds a block inhibitor.
 - **The flag file records that a shutdown has started.** On entering `ShuttingDown`, the server
-  writes three values to `/run/brownout/killpower`: the device identity, the outlet delay, and
-  whether the UPS can cut its outlets. If brownout restarts and finds the file, it resumes `ShuttingDown`.
-  Booting clears `/run`, so the file is gone when the hosts come back up.
+  writes these values to `/run/brownout/killpower`:
+
+  - the device identity
+  - the outlet delay
+  - whether the UPS can cut its outlets
+
+  If brownout restarts and finds the file, it resumes `ShuttingDown`. Booting clears
+  `/run`, so the file is gone when the hosts come back up.
 - **Late clients still receive the order.** The server sends `ShutdownOrder` to every client that
   asks for shutdown orders and connects while the server is in `ShuttingDown`.
 - **brownout sends the outlet command last.** The packaged systemd shutdown hook runs after every
@@ -838,7 +848,8 @@ brownout runs as `unconfined_service_t`, so it doesn't need its own SELinux poli
 
 The unit's sandbox restricts brownout to hidraw devices, write access to `/run/brownout`, and
 Unix, IP, and netlink sockets. The unit starts before the network is online, because the server
-must read the UPS as soon as it starts. Set the `OTEL_EXPORTER_OTLP_*` variables in a drop-in file
+must read the UPS as soon as it starts. `TimeoutStopSec` is 10 minutes, because a client waits for
+its host's other units to stop. Set the `OTEL_EXPORTER_OTLP_*` variables in a drop-in file
 for the unit.
 
 ## Source layout and tests

@@ -45,7 +45,7 @@ tracing-subscriber = "0.3.24"
 udev = { version = "0.9.3", features = ["send"] }
 x509-parser = "0.18.1"
 zbus = { version = "6.8.0", default-features = false, features = ["tokio"] }
-zbus_systemd = { version = "0.26201.0", features = ["login1"] }
+zbus_systemd = { version = "0.26201.0", features = ["login1", "systemd1"] }
 
 [lints.rust]
 unsafe_code = "forbid"

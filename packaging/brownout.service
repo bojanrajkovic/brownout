@@ -2,8 +2,9 @@
 Description=brownout UPS monitor
 Documentation=https://github.com/bojanrajkovic/brownout
 # brownout starts before the network is online, because the server must read the UPS as soon as
-# it starts. It retries network connections that fail.
-After=network.target
+# it starts. It retries network connections that fail. systemd stops units in the reverse
+# of their start order, so the network and D-Bus stay up until brownout has stopped.
+After=network.target dbus.service
 
 [Service]
 ExecStart=/usr/bin/brownout run
@@ -13,6 +14,8 @@ User=brownout
 Group=brownout
 Restart=always
 RestartSec=5
+# A client that is shutting its host down stops only after the host's other units have stopped.
+TimeoutStopSec=10min
 
 # The kill-power flag and the local socket are in this directory. tmpfiles.d creates
 # it, so that it remains after the service stops and the shutdown hook can read the flag.

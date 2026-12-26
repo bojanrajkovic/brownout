@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use brownout::config::ServerConfig;
 use brownout::server::{self, Options, ServerError};
+use brownout::shutdown::StartedShutdown;
 use host::{RecordingHost, Step};
 
 const OPTIONS: Options = Options {
@@ -63,7 +64,7 @@ async fn the_server_writes_the_flag_and_then_powers_the_host_off_in_an_outage() 
 #[tokio::test]
 async fn a_resumed_shutdown_powers_the_host_off_after_client_grace() {
     let host = RecordingHost {
-        shutdown_in_progress: true,
+        started_shutdown: Some(StartedShutdown { group: None }),
         ..RecordingHost::default()
     };
 
@@ -95,7 +96,7 @@ async fn the_server_stops_when_the_ups_does_not_report_a_reading_that_a_trigger_
 async fn a_resumed_shutdown_continues_when_the_ups_does_not_report_a_reading_that_a_trigger_needs()
 {
     let host = RecordingHost {
-        shutdown_in_progress: true,
+        started_shutdown: Some(StartedShutdown { group: None }),
         ..RecordingHost::default()
     };
 

@@ -4,7 +4,7 @@
 //! The conversion from the private type to the public type validates what deserializing can't
 //! check, such as a `[shutdown]` table that has neither trigger.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -17,9 +17,9 @@ use thiserror::Error;
 
 use crate::driver::hid::quirk::Quirk;
 use crate::grpc::client::ServerUrl;
-use crate::grpc::permissions::PermissionMap;
+use crate::grpc::permissions::{PermissionMap, Permissions, normalize};
 use crate::mqtt::BrokerUrl;
-use crate::policy::{ShutdownPolicy, Triggers};
+use crate::policy::{Group, ShutdownPolicy, Triggers};
 
 /// Why brownout couldn't load its config file.
 #[derive(Debug, Error)]
@@ -120,6 +120,20 @@ pub enum Invalid {
     NoTrigger,
     #[error("`{0}` must be longer than zero")]
     Zero(&'static str),
+    #[error("`order` in `[shutdown]` lists the group `{0}` more than once")]
+    RepeatedGroup(String),
+    #[error(
+        "`order` in `[shutdown]` lists `{0}`, but the file has no `[shutdown.groups.{0}]` table"
+    )]
+    UnknownGroup(String),
+    #[error("`order` in `[shutdown]` doesn't list the group `{0}`")]
+    UnorderedGroup(String),
+    #[error("the client `{0}` is in more than one shutdown group")]
+    ClientInTwoGroups(String),
+    #[error(
+        "the client `{0}` is in a shutdown group, but `[grpc.clients]` doesn't grant it both the `read` and `shutdown` permissions"
+    )]
+    GroupedClientWithoutPermission(String),
     #[error("`[mqtt]` has `password_file` but no `username`")]
     PasswordWithoutUsername,
     #[error("`{0}` in `[mqtt]` applies only to an `mqtts://` URL")]
@@ -185,14 +199,21 @@ fn server(raw: RawConfig) -> Result<ServerConfig, Invalid> {
     let count = raw.ups.len();
     let mut upses = raw.ups.into_iter();
     match (upses.next(), count) {
-        (Some((ups_key, ups)), 1) => Ok(ServerConfig {
-            ups_key,
-            ups,
-            shutdown: raw.shutdown.ok_or(Invalid::NoShutdown)?,
-            grpc: raw.grpc,
-            mqtt: raw.mqtt,
-            quirks: raw.quirk,
-        }),
+        (Some((ups_key, ups)), 1) => {
+            let shutdown = raw.shutdown.ok_or(Invalid::NoShutdown)?;
+            shutdown
+                .order
+                .check_permissions(raw.grpc.as_ref().map(|grpc| &grpc.clients))?;
+
+            Ok(ServerConfig {
+                ups_key,
+                ups,
+                shutdown,
+                grpc: raw.grpc,
+                mqtt: raw.mqtt,
+                quirks: raw.quirk,
+            })
+        }
         (None, _) => Err(Invalid::NoMode),
         (Some(_), count) => Err(Invalid::ManyUpses(count)),
     }
@@ -473,6 +494,96 @@ pub struct Shutdown {
     pub policy: ShutdownPolicy,
     /// The time from the outlet command until the UPS cuts power to its outlets.
     pub outlet_off_after: Duration,
+    pub order: ShutdownOrder,
+}
+
+/// The shutdown groups, in the order they shut down. The list is empty if the config has no groups.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ShutdownOrder(Vec<ShutdownGroup>);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ShutdownGroup {
+    name: String,
+    /// The normalized DNS names of the group's clients.
+    clients: BTreeSet<String>,
+}
+
+impl ShutdownOrder {
+    fn new(order: Vec<String>, mut groups: BTreeMap<String, RawGroup>) -> Result<Self, Invalid> {
+        let mut ordered: Vec<ShutdownGroup> = Vec::new();
+        let mut grouped = BTreeSet::new();
+        for name in order {
+            if ordered.iter().any(|group| group.name == name) {
+                return Err(Invalid::RepeatedGroup(name));
+            }
+            let Some(group) = groups.remove(&name) else {
+                return Err(Invalid::UnknownGroup(name));
+            };
+            let clients: BTreeSet<String> =
+                group.clients.iter().map(|name| normalize(name)).collect();
+            for client in &clients {
+                if !grouped.insert(client.clone()) {
+                    return Err(Invalid::ClientInTwoGroups(client.clone()));
+                }
+            }
+            ordered.push(ShutdownGroup { name, clients });
+        }
+
+        match groups.into_keys().next() {
+            Some(name) => Err(Invalid::UnorderedGroup(name)),
+            None => Ok(Self(ordered)),
+        }
+    }
+
+    /// Checks that every client in a group may ask for shutdown orders.
+    fn check_permissions(&self, permissions: Option<&PermissionMap>) -> Result<(), Invalid> {
+        for client in self.0.iter().flat_map(|group| &group.clients) {
+            let granted = permissions.map_or(Permissions::empty(), |permissions| {
+                permissions.granted_to([client.as_str()])
+            });
+            if !granted.contains(Permissions::READ | Permissions::SHUTDOWN) {
+                return Err(Invalid::GroupedClientWithoutPermission(client.clone()));
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Returns the group of a client whose certificate has these DNS names. If the names are in
+    /// several groups, the client shuts down with the last one, because a host that shuts down too
+    /// early can break the hosts that depend on it. A client in no group shuts down with the first.
+    #[must_use]
+    pub fn group_of(&self, dns_names: &[String]) -> Group {
+        let names: Vec<String> = dns_names.iter().map(|name| normalize(name)).collect();
+        let position = self
+            .0
+            .iter()
+            .rposition(|group| group.clients.iter().any(|client| names.contains(client)));
+
+        position.map_or_default(Group)
+    }
+
+    /// Returns the name of `group`, or `None` if the config has no groups.
+    #[must_use]
+    pub fn name(&self, group: Group) -> Option<&str> {
+        self.0.get(group.0).map(|group| group.name.as_str())
+    }
+
+    /// Returns the group called `name`.
+    #[must_use]
+    pub fn find(&self, name: &str) -> Option<Group> {
+        self.0
+            .iter()
+            .position(|group| group.name == name)
+            .map(Group)
+    }
+}
+
+/// One `[shutdown.groups.<name>]` table.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGroup {
+    clients: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -488,6 +599,10 @@ struct RawShutdown {
     client_grace: Duration,
     #[serde(with = "humantime_serde")]
     outlet_off_after: Duration,
+    #[serde(default)]
+    order: Vec<String>,
+    #[serde(default)]
+    groups: BTreeMap<String, RawGroup>,
 }
 
 fn default_lost_on_battery_for() -> Duration {
@@ -529,6 +644,7 @@ impl TryFrom<RawShutdown> for Shutdown {
                 client_grace: raw.client_grace,
             },
             outlet_off_after: raw.outlet_off_after,
+            order: ShutdownOrder::new(raw.order, raw.groups)?,
         })
     }
 }
@@ -588,6 +704,7 @@ mod tests {
                         client_grace: secs(90),
                     },
                     outlet_off_after: secs(60),
+                    order: ShutdownOrder::default(),
                 },
                 grpc: None,
                 mqtt: None,
@@ -649,6 +766,100 @@ mod tests {
             error(&[UPS, shutdown]),
             "`[shutdown]` needs `on_battery_for`, `runtime_below`, or both"
         );
+    }
+
+    /// Parses a file with this `order`, a `lab` group with `lab_clients`, and a `databases` group
+    /// with `db.example.internal`.
+    fn parse_groups(order: &str, lab_clients: &str) -> Result<ShutdownOrder, String> {
+        let groups = format!(
+            r#"
+            order = {order}
+
+            [shutdown.groups.lab]
+            clients = {lab_clients}
+
+            [shutdown.groups.databases]
+            clients = ["db.example.internal"]
+
+            [grpc]
+            listen = "[::]:7000"
+            cert = "server.crt"
+            key = "server.key"
+            ca = "ca.crt"
+
+            [grpc.clients]
+            "lab-1.example.internal" = ["read", "shutdown"]
+            "lab-2.example.internal" = ["read", "shutdown"]
+            "db.example.internal" = ["read", "shutdown"]
+            "reader.example.internal" = ["read"]
+            "#
+        );
+
+        parse(&[UPS, SHUTDOWN, &groups])
+            .map(|config| config.shutdown.order)
+            .map_err(|error| error.message().to_owned())
+    }
+
+    const LAB: &str = r#"["Lab-1.example.internal.", "lab-2.example.internal"]"#;
+
+    #[test]
+    fn a_client_belongs_to_the_group_that_lists_one_of_its_names() {
+        let order = parse_groups(r#"["lab", "databases"]"#, LAB).unwrap();
+        let group_of = |names: &[&str]| {
+            let names: Vec<String> = names.iter().map(|&name| name.to_owned()).collect();
+            order.name(order.group_of(&names)).unwrap().to_owned()
+        };
+
+        assert_eq!(group_of(&["lab-1.example.internal"]), "lab");
+        assert_eq!(group_of(&["DB.example.internal"]), "databases");
+        // A client in no group shuts down with the first group.
+        assert_eq!(group_of(&["other.example.internal"]), "lab");
+        // A client whose names are in two groups shuts down with the later one.
+        assert_eq!(
+            group_of(&["db.example.internal", "lab-1.example.internal"]),
+            "databases"
+        );
+    }
+
+    #[test]
+    fn an_order_that_does_not_match_the_groups_is_invalid() {
+        assert_eq!(
+            parse_groups(r#"["lab"]"#, LAB).unwrap_err(),
+            "`order` in `[shutdown]` doesn't list the group `databases`"
+        );
+        assert_eq!(
+            parse_groups(r#"["lab", "apps", "databases"]"#, LAB).unwrap_err(),
+            "`order` in `[shutdown]` lists `apps`, but the file has no `[shutdown.groups.apps]` \
+             table"
+        );
+        assert_eq!(
+            parse_groups(r#"["lab", "databases", "lab"]"#, LAB).unwrap_err(),
+            "`order` in `[shutdown]` lists the group `lab` more than once"
+        );
+    }
+
+    #[test]
+    fn a_client_in_two_groups_is_invalid() {
+        assert_eq!(
+            parse_groups(r#"["lab", "databases"]"#, r#"["DB.example.internal"]"#).unwrap_err(),
+            "the client `db.example.internal` is in more than one shutdown group"
+        );
+    }
+
+    #[test]
+    fn a_grouped_client_without_the_shutdown_permission_is_invalid() {
+        for client in ["reader.example.internal", "unlisted.example.internal"] {
+            let error =
+                parse_groups(r#"["lab", "databases"]"#, &format!("[\"{client}\"]")).unwrap_err();
+
+            assert_eq!(
+                error,
+                format!(
+                    "the client `{client}` is in a shutdown group, but `[grpc.clients]` doesn't \
+                     grant it both the `read` and `shutdown` permissions"
+                )
+            );
+        }
     }
 
     #[test]

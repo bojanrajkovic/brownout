@@ -40,7 +40,8 @@ impl Server {
     /// Starts a server that reads `scenario`, triggers a shutdown after `on_battery_for` on
     /// battery, and has these `[grpc.clients]`:
     ///
-    /// - `client.test` has `read` and `shutdown`
+    /// - `client.test` has `read` and `shutdown`, and shuts down first
+    /// - `database.test` has `read` and `shutdown`, and shuts down last
     /// - `reader.test` has `read`
     /// - `admin.test` has `read` and `command`
     pub fn start(scenario: &str, on_battery_for: &str) -> Self {
@@ -67,6 +68,13 @@ impl Server {
             on_battery_for = "{on_battery_for}"
             client_grace = "1h"
             outlet_off_after = "60s"
+            order = ["apps", "databases"]
+
+            [shutdown.groups.apps]
+            clients = ["client.test"]
+
+            [shutdown.groups.databases]
+            clients = ["database.test"]
 
             [grpc]
             listen = "127.0.0.1:{port}"
@@ -76,6 +84,7 @@ impl Server {
 
             [grpc.clients]
             "client.test" = ["read", "shutdown"]
+            "database.test" = ["read", "shutdown"]
             "reader.test" = ["read"]
             "admin.test" = ["read", "command"]
             "#,

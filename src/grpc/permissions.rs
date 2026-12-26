@@ -97,7 +97,7 @@ pub struct Wildcard(String);
 
 /// Writes a DNS name in the form that the map compares. DNS names are case-insensitive, and a
 /// name with a trailing dot is the same name.
-fn normalize(name: &str) -> String {
+pub(crate) fn normalize(name: &str) -> String {
     name.trim_end_matches('.').to_ascii_lowercase()
 }
 

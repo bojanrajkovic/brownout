@@ -12,25 +12,28 @@ use std::time::Duration;
 use brownout::grpc::client::connect_network;
 use brownout::grpc::proto::run_command_request::Command;
 use brownout::grpc::proto::watch_event::Event;
-use brownout::grpc::proto::{RunCommandRequest, WatchRequest};
+use brownout::grpc::proto::{RunCommandRequest, WatchEvent, WatchRequest};
 use host::Step;
 use mtls_server::Server;
 use tls::Ca;
-use tonic::Code;
+use tonic::{Code, Streaming};
 
-#[tokio::test]
-async fn the_server_powers_off_when_its_only_client_disconnects_after_a_shutdown_order() {
-    let mut server = Server::start("long-outage", "1s");
-    let mut client = server.connect("client.test").await;
-    let mut stream = client
+/// Connects as `dns_name` and asks for shutdown orders.
+async fn ask_for_orders(server: &Server, dns_name: &str) -> Streaming<WatchEvent> {
+    let mut client = server.connect(dns_name).await;
+
+    client
         .watch(WatchRequest {
             receive_shutdown_orders: true,
         })
         .await
         .unwrap()
-        .into_inner();
+        .into_inner()
+}
 
-    tokio::time::timeout(Duration::from_secs(5), async {
+/// Reads `stream`, and returns whether a shutdown order arrives within `limit`.
+async fn receives_order(stream: &mut Streaming<WatchEvent>, limit: Duration) -> bool {
+    tokio::time::timeout(limit, async {
         loop {
             let event = stream.message().await.unwrap().expect("the stream ended");
             if matches!(event.event, Some(Event::Shutdown(_))) {
@@ -39,9 +42,38 @@ async fn the_server_powers_off_when_its_only_client_disconnects_after_a_shutdown
         }
     })
     .await
-    .expect("the shutdown order didn't arrive");
+    .is_ok()
+}
+
+#[tokio::test]
+async fn the_server_orders_a_group_only_after_the_group_before_it_disconnects() {
+    let server = Server::start("long-outage", "1s");
+    let mut database = ask_for_orders(&server, "database.test").await;
+    let mut app = ask_for_orders(&server, "client.test").await;
+
+    assert!(receives_order(&mut app, Duration::from_secs(5)).await);
+    assert!(!receives_order(&mut database, Duration::from_millis(500)).await);
+    drop(app);
+    assert!(receives_order(&mut database, Duration::from_secs(5)).await);
+
+    let steps = server.host.steps.lock().unwrap();
+    let groups: Vec<_> = steps
+        .iter()
+        .map(|step| match step {
+            Step::WroteFlag(flag) => flag.group.as_deref(),
+            Step::PoweredOff => panic!("the server powered off before the last group"),
+        })
+        .collect();
+    assert_eq!(groups, [Some("apps"), Some("databases")]);
+}
+
+#[tokio::test]
+async fn the_server_powers_off_when_its_only_client_disconnects_after_a_shutdown_order() {
+    let mut server = Server::start("long-outage", "1s");
+    let mut stream = ask_for_orders(&server, "client.test").await;
+
+    assert!(receives_order(&mut stream, Duration::from_secs(5)).await);
     drop(stream);
-    drop(client);
 
     // `client_grace` is an hour, so the server stops this soon only because the client
     // disconnected.

@@ -31,6 +31,8 @@ pub enum ClientEvent {
     /// A client connected. The server sends on `order` when the client must shut down.
     Joined {
         id: ClientId,
+        /// The DNS names in the client's certificate.
+        dns_names: Vec<String>,
         order: oneshot::Sender<()>,
     },
     /// The client's stream closed.
@@ -91,12 +93,7 @@ impl UpsService {
         match &self.access {
             Access::Local => Permissions::LOCAL,
             Access::Network(clients) => {
-                // The first certificate is the caller's own. The rest are its CA chain.
-                let certificates = request.peer_certs();
-                let names = certificates
-                    .as_deref()
-                    .and_then(|certificates| certificates.first())
-                    .map_or_else(Vec::new, |certificate| dns_names(certificate));
+                let names = caller_names(request);
                 let granted = clients.granted_to(names.iter().map(String::as_str));
                 if granted.is_empty() {
                     debug!(
@@ -109,6 +106,17 @@ impl UpsService {
             }
         }
     }
+}
+
+/// Returns the DNS names in the caller's certificate. Returns an empty list for a caller on
+/// the local socket.
+fn caller_names<T>(request: &Request<T>) -> Vec<String> {
+    // The first certificate is the caller's own. The rest are its CA chain.
+    let certificates = request.peer_certs();
+    certificates
+        .as_deref()
+        .and_then(|certificates| certificates.first())
+        .map_or_else(Vec::new, |certificate| dns_names(certificate))
 }
 
 /// Returns the DNS names in a certificate's subject alternative name extension. Returns an empty
@@ -154,8 +162,10 @@ impl ups_server::Ups for UpsService {
         };
         check(self.granted(&request), required)?;
 
-        let client = receive_shutdown_orders
-            .then(|| ClientId(self.next_client.fetch_add(1, Ordering::Relaxed)));
+        let client = receive_shutdown_orders.then(|| {
+            let id = ClientId(self.next_client.fetch_add(1, Ordering::Relaxed));
+            (id, caller_names(&request))
+        });
         let (events, stream) = mpsc::channel(STREAM_BUFFER);
         tokio::spawn(stream_events(self.channels.clone(), client, events));
 
@@ -193,7 +203,7 @@ impl ups_server::Ups for UpsService {
 /// caller.
 async fn stream_events(
     channels: Channels,
-    client: Option<ClientId>,
+    client: Option<(ClientId, Vec<String>)>,
     events: mpsc::Sender<Result<WatchEvent, Status>>,
 ) {
     let Channels {
@@ -206,12 +216,15 @@ async fn stream_events(
     telemetry::counters().grpc_clients.add(1, &[]);
 
     let mut order = None;
-    if let Some(id) = client {
+    let mut joined = None;
+    if let Some((id, dns_names)) = client {
+        joined = Some(id);
         let (send_order, receive_order) = oneshot::channel();
         order = Some(receive_order);
         // The send fails only if the server has stopped, and then the caller's stream ends too.
         let _ = clients.send(ClientEvent::Joined {
             id,
+            dns_names,
             order: send_order,
         });
     }
@@ -254,7 +267,7 @@ async fn stream_events(
     }
 
     telemetry::counters().grpc_clients.add(-1, &[]);
-    if let Some(id) = client {
+    if let Some(id) = joined {
         let _ = clients.send(ClientEvent::Left(id));
     }
 }
@@ -298,6 +311,7 @@ mod tests {
                 commands,
                 clients: clients_tx,
             };
+            let client = client.map(|id| (id, vec!["client.test".to_owned()]));
             tokio::spawn(stream_events(channels, client, events_tx));
 
             Self {
@@ -387,7 +401,7 @@ mod tests {
         fixture.next_event().await;
         fixture.next_event().await;
 
-        let ClientEvent::Joined { id, order } = fixture.next_client_event().await else {
+        let ClientEvent::Joined { id, order, .. } = fixture.next_client_event().await else {
             panic!("the first client event wasn't a join");
         };
         assert_eq!(id, ClientId(7));

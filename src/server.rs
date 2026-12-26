@@ -20,7 +20,7 @@ use crate::grpc::service::{Channels, ClientEvent, UpsService};
 use crate::model::{Capabilities, DeviceIdentity};
 use crate::mqtt;
 use crate::policy::{
-    Action, ClientId, Event, Machine, MissingReading, ShutdownPolicy, State, Trigger,
+    Action, ClientId, Event, Group, Machine, MissingReading, ShutdownPolicy, State, Trigger,
 };
 use crate::shutdown::{Host, KillPowerFlag, StartedShutdown};
 use crate::telemetry;
@@ -161,6 +161,7 @@ pub async fn run(
                     identity.as_ref(),
                     capabilities.get(),
                     shutdown_order.name(group),
+                    shutdown_order.names(machine.ordered_early()),
                 ),
                 Action::OrderShutdown(client) => {
                     info!(?client, "ordering a client to shut down");
@@ -196,17 +197,33 @@ fn start_machine(
     order: &ShutdownOrder,
     started: Option<StartedShutdown>,
 ) -> Machine {
-    let Some(StartedShutdown { group }) = started else {
+    let Some(started) = started else {
         return Machine::new(policy);
     };
+    let (group, ordered_early) = match &started {
+        StartedShutdown::InGroup {
+            group,
+            ordered_early,
+        } => (
+            // If the config no longer has the group, the shutdown starts again from the first
+            // group.
+            order.find(group).unwrap_or_default(),
+            ordered_early.as_slice(),
+        ),
+        StartedShutdown::AfterLastGroup => (order.after_last_group(), [].as_slice()),
+        StartedShutdown::Unknown => (Group::default(), [].as_slice()),
+    };
+    let ordered_early: Vec<Group> = ordered_early
+        .iter()
+        .filter_map(|name| order.find(name))
+        .collect();
     warn!(
-        group,
+        ?started,
+        group = order.name(group),
         "resuming the shutdown that an earlier brownout process started"
     );
-    // If the config no longer has the group, the shutdown starts again from the first group.
-    let group = group.and_then(|name| order.find(&name));
 
-    Machine::resume_shutdown(policy, group.unwrap_or_default(), Instant::now())
+    Machine::resume_shutdown(policy, group, ordered_early, Instant::now())
 }
 
 /// Finds the shutdown group of a client that asked for shutdown orders.
@@ -215,7 +232,7 @@ fn client_joined(client: ClientId, dns_names: &[String], order: &ShutdownOrder) 
     info!(
         ?client,
         ?dns_names,
-        group = order.name(group),
+        group = group.and_then(|group| order.name(group)),
         "a client asked for shutdown orders"
     );
 
@@ -342,6 +359,7 @@ fn write_kill_power_flag(
     identity: Option<&DeviceIdentity>,
     capabilities: Option<&Capabilities>,
     group: Option<&str>,
+    ordered_early: Vec<String>,
 ) {
     let Some(identity) = identity else {
         // A resumed shutdown can reach another group before the first reading. The flag from the
@@ -358,6 +376,7 @@ fn write_kill_power_flag(
         // missing only if no reading has identified the UPS.
         can_cut_outlets: capabilities.is_none_or(|capabilities| capabilities.can_cut_outlets),
         group: group.map(str::to_owned),
+        ordered_early,
     });
 }
 
@@ -447,6 +466,62 @@ mod tests {
         );
     }
 
+    /// Resumes a shutdown that reaches the `lab` group before the `databases` group. Returns whether
+    /// a client in `databases` receives its order as soon as it reconnects.
+    fn resumed_shutdown_orders_databases(started: StartedShutdown) -> bool {
+        let shutdown: Shutdown = toml::from_str(
+            r#"
+            on_battery_for = "2m"
+            client_grace = "90s"
+            outlet_off_after = "60s"
+            order = ["lab", "databases"]
+
+            [groups.lab]
+            clients = ["lab.example.internal"]
+
+            [groups.databases]
+            clients = ["db.example.internal"]
+            "#,
+        )
+        .unwrap();
+        let mut machine = start_machine(shutdown.policy, &shutdown.order, Some(started));
+        let client = ClientId(1);
+        let joined = client_joined(client, &["db.example.internal".to_owned()], &shutdown.order);
+
+        machine.handle(joined, Instant::now()) == [Action::OrderShutdown(client)]
+    }
+
+    fn in_group(group: &str, ordered_early: &[&str]) -> StartedShutdown {
+        StartedShutdown::InGroup {
+            group: group.to_owned(),
+            ordered_early: ordered_early.iter().map(|&name| name.to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn a_resumed_shutdown_continues_from_the_group_it_had_reached() {
+        assert!(!resumed_shutdown_orders_databases(in_group("lab", &[])));
+        assert!(resumed_shutdown_orders_databases(in_group(
+            "databases",
+            &[]
+        )));
+        // `databases` shut down early, so its clients don't wait for `lab`.
+        assert!(resumed_shutdown_orders_databases(in_group(
+            "lab",
+            &["databases"]
+        )));
+        assert!(resumed_shutdown_orders_databases(
+            StartedShutdown::AfterLastGroup
+        ));
+    }
+
+    #[test]
+    fn a_resumed_shutdown_starts_from_the_first_group_if_the_flag_is_damaged_or_the_group_was_removed()
+     {
+        assert!(!resumed_shutdown_orders_databases(StartedShutdown::Unknown));
+        assert!(!resumed_shutdown_orders_databases(in_group("removed", &[])));
+    }
+
     /// A host that records each kill-power flag that the server writes.
     #[derive(Default)]
     struct FlagHost(Vec<KillPowerFlag>);
@@ -483,6 +558,7 @@ mod tests {
             Some(&identity),
             Some(&capabilities),
             Some("databases"),
+            vec!["lab".to_owned()],
         );
 
         assert_eq!(
@@ -492,6 +568,7 @@ mod tests {
                 identity,
                 can_cut_outlets: false,
                 group: Some("databases".to_owned()),
+                ordered_early: vec!["lab".to_owned()],
             }]
         );
     }

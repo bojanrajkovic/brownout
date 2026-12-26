@@ -60,6 +60,9 @@ pub struct ShutdownPolicy {
     pub lost_on_battery_for: Duration,
     /// How long the server waits for each group's clients to disconnect.
     pub client_grace: Duration,
+    /// The time on battery after which each group shuts down early. A group without an entry shuts
+    /// down only when a trigger fires.
+    pub early: BTreeMap<Group, Duration>,
 }
 
 /// A trigger is configured, but the UPS doesn't report the reading the trigger needs.
@@ -105,8 +108,12 @@ pub enum Event {
     Reading(Box<Reading>),
     /// Time passed. The caller sends this regularly so that timers fire without a new reading.
     Tick,
-    /// A client in `group` connected and asked for shutdown orders.
-    ClientJoined { client: ClientId, group: Group },
+    /// A client connected and asked for shutdown orders. `group` is `None` if the client is in no
+    /// group.
+    ClientJoined {
+        client: ClientId,
+        group: Option<Group>,
+    },
     /// A client's stream closed.
     ClientLeft(ClientId),
 }
@@ -147,6 +154,17 @@ pub enum Action {
     PowerOffSelf,
 }
 
+/// The group that the machine is shutting down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Step {
+    group: Group,
+    /// When the machine ordered `group` to shut down, or when it resumed a shutdown at `group`.
+    since: Instant,
+    /// Whether the machine has sent an order to every client in `group`. It's false only in a
+    /// resumed shutdown, until the first client in the group reconnects.
+    clients_were_ordered: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Online,
@@ -158,15 +176,7 @@ enum Phase {
         /// When the UPS stopped responding, or `None` if it's responding.
         lost_since: Option<Instant>,
     },
-    ShuttingDown {
-        /// The group that the machine is waiting for.
-        group: Group,
-        /// When the shutdown reached `group`.
-        since: Instant,
-        /// Whether the machine has sent an order to every client in `group`. It's false only in a
-        /// resumed shutdown, until the first client in the group reconnects.
-        clients_were_ordered: bool,
-    },
+    ShuttingDown(Step),
     PoweringOff,
 }
 
@@ -175,8 +185,12 @@ enum Phase {
 pub struct Machine {
     policy: ShutdownPolicy,
     phase: Phase,
-    /// Clients that asked for shutdown orders and are still connected.
-    clients: BTreeMap<ClientId, Group>,
+    /// Clients that asked for shutdown orders and are still connected. A client in no group has
+    /// `None` until a shutdown starts.
+    clients: BTreeMap<ClientId, Option<Group>>,
+    /// For the current outage, when the machine last ordered a client in each early group to shut
+    /// down.
+    ordered_early: BTreeMap<Group, Instant>,
 }
 
 impl Machine {
@@ -186,23 +200,36 @@ impl Machine {
             policy,
             phase: Phase::Online,
             clients: BTreeMap::new(),
+            ordered_early: BTreeMap::new(),
         }
     }
 
     /// Builds a machine whose shutdown has already reached `group`. brownout uses this when it
     /// starts and finds the kill-power flag from a shutdown that an earlier process began.
+    /// `ordered_early` contains the groups that the earlier process ordered to shut down early.
     ///
     /// No client is connected yet, so the machine waits up to `client_grace` for the group's
     /// clients to reconnect before it moves on.
     #[must_use]
-    pub fn resume_shutdown(policy: ShutdownPolicy, group: Group, now: Instant) -> Self {
+    pub fn resume_shutdown(
+        policy: ShutdownPolicy,
+        group: Group,
+        ordered_early: impl IntoIterator<Item = Group>,
+        now: Instant,
+    ) -> Self {
         Self {
+            // The machine doesn't know when the earlier process sent the orders, so `client_grace`
+            // starts again for these groups too.
+            ordered_early: ordered_early
+                .into_iter()
+                .map(|group| (group, now))
+                .collect(),
             policy,
-            phase: Phase::ShuttingDown {
+            phase: Phase::ShuttingDown(Step {
                 group,
                 since: now,
                 clients_were_ordered: false,
-            },
+            }),
             clients: BTreeMap::new(),
         }
     }
@@ -212,9 +239,14 @@ impl Machine {
         match self.phase {
             Phase::Online => State::Online,
             Phase::OnBattery { .. } => State::OnBattery,
-            Phase::ShuttingDown { .. } => State::ShuttingDown,
+            Phase::ShuttingDown(_) => State::ShuttingDown,
             Phase::PoweringOff => State::PoweringOff,
         }
+    }
+
+    /// Returns the groups that the machine ordered to shut down early in the current outage.
+    pub fn ordered_early(&self) -> impl Iterator<Item = Group> {
+        self.ordered_early.keys().copied()
     }
 
     /// Applies one event and returns what the caller must do, in order.
@@ -224,25 +256,7 @@ impl Machine {
             Event::Reading(reading) => self.on_reading(&reading, now, &mut actions),
             Event::Tick => {}
             Event::ClientJoined { client, group } => {
-                self.clients.insert(client, group);
-                // A client that connects after the shutdown reached its group still has to shut
-                // down. The server can stay in `PoweringOff` for a while, so the machine also
-                // orders clients that join in that phase.
-                match &mut self.phase {
-                    Phase::ShuttingDown {
-                        group: current,
-                        clients_were_ordered,
-                        ..
-                    } if group <= *current => {
-                        *clients_were_ordered |= group == *current;
-                        // If the client's own group has finished, the machine waits for the client
-                        // along with the current group.
-                        self.clients.insert(client, *current);
-                        actions.push(Action::OrderShutdown(client));
-                    }
-                    Phase::PoweringOff => actions.push(Action::OrderShutdown(client)),
-                    Phase::Online | Phase::OnBattery { .. } | Phase::ShuttingDown { .. } => {}
-                }
+                self.on_joined(client, group, now, &mut actions);
             }
             Event::ClientLeft(client) => {
                 self.clients.remove(&client);
@@ -250,6 +264,45 @@ impl Machine {
         }
         self.check_timers(now, &mut actions);
         actions
+    }
+
+    /// Sends the client a shutdown order immediately if the machine has already ordered the client's
+    /// group to shut down. During a shutdown, the machine adds a client in no group to the current
+    /// group. If the current group shut down early, the machine adds the client to the first later
+    /// group that didn't.
+    ///
+    /// If the client's own group has finished, the machine waits for the client along with the
+    /// current group.
+    fn on_joined(
+        &mut self,
+        client: ClientId,
+        group: Option<Group>,
+        now: Instant,
+        actions: &mut Vec<Action>,
+    ) {
+        let ordered_early = group.and_then(|group| self.ordered_early.get_mut(&group));
+        let was_ordered_early = ordered_early.is_some();
+        if let Some(ordered_at) = ordered_early {
+            // The group's `client_grace` may have run out already, so restart it to give this
+            // client time to stop.
+            *ordered_at = now;
+        }
+        let (group, reached) = match self.phase {
+            Phase::Online | Phase::OnBattery { .. } => (group, false),
+            Phase::ShuttingDown(mut step) => {
+                let group = group.unwrap_or_else(|| self.first_not_ordered_early(step.group));
+                step.clients_were_ordered |= group == step.group;
+                self.phase = Phase::ShuttingDown(step);
+                (Some(group.max(step.group)), group <= step.group)
+            }
+            // The server can stay in this phase for a while. A client that joins during this phase
+            // must also shut down.
+            Phase::PoweringOff => (group, true),
+        };
+        self.clients.insert(client, group);
+        if reached || was_ordered_early {
+            actions.push(Action::OrderShutdown(client));
+        }
     }
 
     fn on_reading(&mut self, reading: &Reading, now: Instant, actions: &mut Vec<Action>) {
@@ -275,6 +328,7 @@ impl Machine {
             }
             (Phase::OnBattery { .. }, Some(false)) => {
                 self.phase = Phase::Online;
+                self.ordered_early.clear();
                 actions.push(Action::StateChanged {
                     state: State::Online,
                     trigger: None,
@@ -340,39 +394,66 @@ impl Machine {
                 self.start_shutdown(Trigger::OnBatteryFor, now, actions);
             } else if lost_too_long {
                 self.start_shutdown(Trigger::LostOnBattery, now, actions);
+            } else {
+                self.order_early_groups(now.duration_since(since), now, actions);
             }
         }
-        if let Phase::ShuttingDown {
-            group,
-            since,
-            clients_were_ordered,
-        } = self.phase
+        // This is a loop because the next group's `client_grace` may have run out already, if the
+        // group shut down early.
+        while let Phase::ShuttingDown(step) = self.phase
+            && self.is_finished(step, now)
         {
-            let grace_is_over = now.duration_since(since) >= self.policy.client_grace;
-            let clients_are_gone = clients_were_ordered && self.clients_in(group).next().is_none();
-            if clients_are_gone || grace_is_over {
-                actions.extend(self.clients_in(group).map(Action::ClientTimedOut));
-                self.finish_group(group, now, actions);
+            actions.extend(self.clients_in(step.group).map(Action::ClientTimedOut));
+            self.finish_group(step.group, now, actions);
+        }
+    }
+
+    /// Orders each group to shut down early once the time on battery reaches the group's
+    /// `on_battery_for`.
+    fn order_early_groups(
+        &mut self,
+        on_battery_for: Duration,
+        now: Instant,
+        actions: &mut Vec<Action>,
+    ) {
+        for (&group, &limit) in &self.policy.early {
+            if on_battery_for >= limit && !self.ordered_early.contains_key(&group) {
+                actions.extend(self.clients_in(group).map(Action::OrderShutdown));
+                self.ordered_early.insert(group, now);
             }
         }
+    }
+
+    /// Returns the first group, starting with `group` itself, that the machine hasn't ordered to
+    /// shut down early.
+    fn first_not_ordered_early(&self, mut group: Group) -> Group {
+        while self.ordered_early.contains_key(&group) {
+            group.0 += 1;
+        }
+        group
+    }
+
+    /// Returns `true` if every client in the step's group has disconnected, or if `client_grace`
+    /// has run out.
+    fn is_finished(&self, step: Step, now: Instant) -> bool {
+        let clients_are_gone =
+            step.clients_were_ordered && self.clients_in(step.group).next().is_none();
+
+        clients_are_gone || now.duration_since(step.since) >= self.policy.client_grace
     }
 
     fn clients_in(&self, group: Group) -> impl Iterator<Item = ClientId> {
         self.clients
             .iter()
-            .filter(move |&(_, &in_group)| in_group == group)
+            .filter(move |&(_, &in_group)| in_group == Some(group))
             .map(|(&client, _)| client)
     }
 
     /// Moves to the next group that has a connected client. If all the later groups are empty,
     /// powers the server off.
     fn finish_group(&mut self, finished: Group, now: Instant, actions: &mut Vec<Action>) {
-        let next = self
-            .clients
-            .values()
-            .filter(|&&group| group > finished)
-            .min();
-        if let Some(&group) = next {
+        let groups = self.clients.values().copied().flatten();
+        if let Some(group) = groups.filter(|&group| group > finished).min() {
             self.order_group(group, now, actions);
         } else {
             self.phase = Phase::PoweringOff;
@@ -385,24 +466,35 @@ impl Machine {
     }
 
     fn start_shutdown(&mut self, trigger: Trigger, now: Instant, actions: &mut Vec<Action>) {
+        let ungrouped = self.first_not_ordered_early(Group(0));
+        for group in self.clients.values_mut() {
+            group.get_or_insert(ungrouped);
+        }
+
         actions.push(Action::StateChanged {
             state: State::ShuttingDown,
             trigger: Some(trigger),
         });
-        let first = self.clients.values().min().copied().unwrap_or_default();
-        self.order_group(first, now, actions);
+        let first = self.clients.values().copied().flatten().min();
+        self.order_group(first.unwrap_or_default(), now, actions);
     }
 
+    /// Makes `group` the current group and orders its clients to shut down. If the group's clients
+    /// were already ordered to shut down early, the machine skips the orders and waits for the rest
+    /// of the group's `client_grace`.
     fn order_group(&mut self, group: Group, now: Instant, actions: &mut Vec<Action>) {
-        self.phase = Phase::ShuttingDown {
+        let ordered_early = self.ordered_early.get(&group).copied();
+        self.phase = Phase::ShuttingDown(Step {
             group,
-            since: now,
+            since: ordered_early.unwrap_or(now),
             clients_were_ordered: true,
-        };
+        });
         // The caller writes the flag before it sends any order, so a brownout that crashes right
         // after an order still resumes the shutdown.
         actions.push(Action::WriteKillPowerFlag(group));
-        actions.extend(self.clients_in(group).map(Action::OrderShutdown));
+        if ordered_early.is_none() {
+            actions.extend(self.clients_in(group).map(Action::OrderShutdown));
+        }
     }
 }
 
@@ -419,7 +511,10 @@ mod tests {
     const THIRD: Group = Group(2);
 
     fn joined(client: ClientId, group: Group) -> Event {
-        Event::ClientJoined { client, group }
+        Event::ClientJoined {
+            client,
+            group: Some(group),
+        }
     }
 
     fn policy() -> ShutdownPolicy {
@@ -430,6 +525,7 @@ mod tests {
             },
             lost_on_battery_for: Duration::from_secs(30),
             client_grace: Duration::from_secs(90),
+            early: BTreeMap::new(),
         }
     }
 
@@ -825,6 +921,289 @@ mod tests {
         assert_eq!(machine.state(), State::PoweringOff);
     }
 
+    /// Returns a machine that has been on battery since `start`, with these clients:
+    ///
+    /// - Client 1 is in the first group, which shuts down after 30 seconds.
+    /// - Client 2 is in the second group, which shuts down after 40 seconds.
+    /// - Client 3 is in the third group, which shuts down only when a trigger fires.
+    /// - Client 4 is in no group.
+    fn on_battery_with_early_groups(start: Instant) -> Machine {
+        let mut machine = Machine::new(ShutdownPolicy {
+            early: BTreeMap::from([(FIRST, secs(30)), (SECOND, secs(40))]),
+            ..policy()
+        });
+        machine.handle(joined(ClientId(1), FIRST), start);
+        machine.handle(joined(ClientId(2), SECOND), start);
+        machine.handle(joined(ClientId(3), THIRD), start);
+        machine.handle(
+            Event::ClientJoined {
+                client: ClientId(4),
+                group: None,
+            },
+            start,
+        );
+        machine.handle(live(PowerSource::Battery, 900), start);
+
+        machine
+    }
+
+    #[test]
+    fn a_group_shuts_down_early_without_starting_the_full_shutdown() {
+        let start = Instant::now();
+        let mut machine = on_battery_with_early_groups(start);
+
+        assert_eq!(machine.handle(Event::Tick, start + secs(29)), []);
+        assert_eq!(
+            machine.handle(Event::Tick, start + secs(30)),
+            [Action::OrderShutdown(ClientId(1))]
+        );
+        assert_eq!(machine.handle(Event::Tick, start + secs(31)), []);
+        assert_eq!(machine.state(), State::OnBattery);
+    }
+
+    #[test]
+    fn a_group_shuts_down_early_while_another_group_is_still_shutting_down() {
+        let start = Instant::now();
+        let mut machine = on_battery_with_early_groups(start);
+        machine.handle(Event::Tick, start + secs(30));
+
+        assert_eq!(
+            machine.handle(Event::Tick, start + secs(40)),
+            [Action::OrderShutdown(ClientId(2))]
+        );
+    }
+
+    /// Returns a machine that has been on battery since `start`. At 100 seconds, the machine ordered
+    /// the second group to shut down early. The machine has these clients:
+    ///
+    /// - Client 1 is in the first group.
+    /// - Client 2 is in the second group.
+    /// - Client 3 is in the third group.
+    fn on_battery_with_the_second_group_shutting_down(start: Instant) -> Machine {
+        let mut machine = Machine::new(ShutdownPolicy {
+            early: BTreeMap::from([(SECOND, secs(100))]),
+            ..policy()
+        });
+        machine.handle(joined(ClientId(1), FIRST), start);
+        machine.handle(joined(ClientId(2), SECOND), start);
+        machine.handle(joined(ClientId(3), THIRD), start);
+        machine.handle(live(PowerSource::Battery, 900), start);
+        assert_eq!(
+            machine.handle(Event::Tick, start + secs(100)),
+            [Action::OrderShutdown(ClientId(2))]
+        );
+
+        machine
+    }
+
+    #[test]
+    fn a_shutdown_skips_a_later_group_that_has_already_shut_down_early() {
+        let start = Instant::now();
+        let mut machine = on_battery_with_the_second_group_shutting_down(start);
+        machine.handle(Event::ClientLeft(ClientId(2)), start + secs(110));
+
+        let started = machine.handle(Event::Tick, start + secs(120));
+        let next = machine.handle(Event::ClientLeft(ClientId(1)), start + secs(130));
+
+        assert_eq!(
+            started,
+            [
+                shutdown_started(Trigger::OnBatteryFor),
+                Action::WriteKillPowerFlag(FIRST),
+                Action::OrderShutdown(ClientId(1)),
+            ]
+        );
+        assert_eq!(
+            next,
+            [
+                Action::WriteKillPowerFlag(THIRD),
+                Action::OrderShutdown(ClientId(3)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_shutdown_waits_for_a_later_group_that_is_still_shutting_down_early() {
+        let start = Instant::now();
+        let mut machine = on_battery_with_the_second_group_shutting_down(start);
+        machine.handle(Event::Tick, start + secs(120));
+
+        // Client 2 received its order at 100 seconds, so its group's `client_grace` runs out at 190
+        // seconds.
+        let reached = machine.handle(Event::ClientLeft(ClientId(1)), start + secs(130));
+        let before = machine.handle(Event::Tick, start + secs(189));
+        let after = machine.handle(Event::Tick, start + secs(190));
+
+        assert_eq!(reached, [Action::WriteKillPowerFlag(SECOND)]);
+        assert_eq!(before, []);
+        assert_eq!(
+            after,
+            [
+                Action::ClientTimedOut(ClientId(2)),
+                Action::WriteKillPowerFlag(THIRD),
+                Action::OrderShutdown(ClientId(3)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_shutdown_does_not_wait_again_for_an_early_group_whose_client_grace_ran_out() {
+        let start = Instant::now();
+        let mut machine = on_battery_with_the_second_group_shutting_down(start);
+        machine.handle(Event::Tick, start + secs(120));
+
+        let actions = machine.handle(Event::ClientLeft(ClientId(1)), start + secs(195));
+
+        assert_eq!(
+            actions,
+            [
+                Action::WriteKillPowerFlag(SECOND),
+                Action::ClientTimedOut(ClientId(2)),
+                Action::WriteKillPowerFlag(THIRD),
+                Action::OrderShutdown(ClientId(3)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_client_that_joins_an_early_group_before_the_shutdown_reaches_it_receives_an_order_at_once()
+    {
+        let start = Instant::now();
+        let mut machine = on_battery_with_the_second_group_shutting_down(start);
+        machine.handle(Event::Tick, start + secs(120));
+
+        assert_eq!(
+            machine.handle(joined(ClientId(5), SECOND), start + secs(125)),
+            [Action::OrderShutdown(ClientId(5))]
+        );
+    }
+
+    #[test]
+    fn a_client_that_joins_an_early_group_late_gets_a_full_client_grace() {
+        let start = Instant::now();
+        let mut machine = on_battery_with_the_second_group_shutting_down(start);
+        machine.handle(Event::Tick, start + secs(120));
+        machine.handle(Event::ClientLeft(ClientId(2)), start + secs(125));
+        machine.handle(joined(ClientId(5), SECOND), start + secs(195));
+
+        let reached = machine.handle(Event::ClientLeft(ClientId(1)), start + secs(196));
+        let before = machine.handle(Event::Tick, start + secs(284));
+        let after = machine.handle(Event::Tick, start + secs(285));
+
+        assert_eq!(reached, [Action::WriteKillPowerFlag(SECOND)]);
+        assert_eq!(before, []);
+        assert_eq!(after.first(), Some(&Action::ClientTimedOut(ClientId(5))));
+    }
+
+    #[test]
+    fn a_client_in_no_group_waits_when_a_shutdown_resumes_at_an_early_group() {
+        let start = Instant::now();
+        let mut machine = Machine::resume_shutdown(policy(), FIRST, [FIRST, SECOND], start);
+        machine.handle(
+            Event::ClientJoined {
+                client: ClientId(4),
+                group: None,
+            },
+            start,
+        );
+
+        let actions = machine.handle(Event::Tick, start + secs(90));
+
+        // The second group also shut down early, so client 4 shuts down with the third group.
+        assert_eq!(
+            actions,
+            [
+                Action::WriteKillPowerFlag(THIRD),
+                Action::OrderShutdown(ClientId(4)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_resumed_shutdown_does_not_restart_client_grace_when_it_reaches_an_early_group() {
+        let start = Instant::now();
+        let mut machine = Machine::resume_shutdown(policy(), FIRST, [SECOND], start);
+
+        let on_join = machine.handle(joined(ClientId(2), SECOND), start + secs(5));
+        machine.handle(joined(ClientId(1), FIRST), start + secs(5));
+        let reached = machine.handle(Event::ClientLeft(ClientId(1)), start + secs(30));
+        let after = machine.handle(Event::Tick, start + secs(95));
+
+        assert_eq!(on_join, [Action::OrderShutdown(ClientId(2))]);
+        assert_eq!(reached, [Action::WriteKillPowerFlag(SECOND)]);
+        assert_eq!(after.first(), Some(&Action::ClientTimedOut(ClientId(2))));
+    }
+
+    #[test]
+    fn the_early_timers_restart_after_mains_returns() {
+        let start = Instant::now();
+        let mut machine = on_battery_with_early_groups(start);
+        machine.handle(live(PowerSource::Mains, 900), start + secs(20));
+        machine.handle(live(PowerSource::Battery, 900), start + secs(25));
+
+        assert_eq!(machine.handle(Event::Tick, start + secs(54)), []);
+        assert_eq!(
+            machine.handle(Event::Tick, start + secs(55)),
+            [Action::OrderShutdown(ClientId(1))]
+        );
+    }
+
+    #[test]
+    fn a_client_that_reconnects_after_its_group_shut_down_early_receives_an_order_at_once() {
+        let start = Instant::now();
+        let mut machine = on_battery_with_early_groups(start);
+        machine.handle(Event::Tick, start + secs(30));
+
+        let early = machine.handle(joined(ClientId(5), FIRST), start + secs(35));
+        let later = machine.handle(joined(ClientId(6), THIRD), start + secs(35));
+
+        assert_eq!(early, [Action::OrderShutdown(ClientId(5))]);
+        assert_eq!(later, []);
+    }
+
+    #[test]
+    fn a_shutdown_continues_after_the_groups_that_shut_down_early() {
+        let start = Instant::now();
+        let mut machine = on_battery_with_early_groups(start);
+        machine.handle(Event::Tick, start + secs(30));
+        machine.handle(Event::ClientLeft(ClientId(1)), start + secs(35));
+        machine.handle(Event::Tick, start + secs(40));
+        machine.handle(Event::ClientLeft(ClientId(2)), start + secs(45));
+
+        let actions = machine.handle(Event::Tick, start + secs(120));
+
+        // Client 4 is in no group, so it shuts down with the third group.
+        assert_eq!(
+            actions,
+            [
+                shutdown_started(Trigger::OnBatteryFor),
+                Action::WriteKillPowerFlag(THIRD),
+                Action::OrderShutdown(ClientId(3)),
+                Action::OrderShutdown(ClientId(4)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_client_in_no_group_that_joins_during_a_shutdown_waits_for_the_early_group_to_finish() {
+        let start = Instant::now();
+        let mut machine = on_battery_with_early_groups(start);
+        // Client 2's group is still shutting down early when the shutdown starts at 120 seconds.
+        machine.handle(Event::Tick, start + secs(40));
+        machine.handle(Event::ClientLeft(ClientId(1)), start + secs(45));
+        machine.handle(Event::Tick, start + secs(120));
+
+        let join = Event::ClientJoined {
+            client: ClientId(5),
+            group: None,
+        };
+        let on_join = machine.handle(join, start + secs(121));
+        let after = machine.handle(Event::ClientLeft(ClientId(2)), start + secs(125));
+
+        assert_eq!(on_join, []);
+        assert!(after.contains(&Action::OrderShutdown(ClientId(5))));
+    }
+
     /// Starts a shutdown 120 seconds after `start`, with client 1 in the first group and client 3
     /// in the third.
     fn shutting_down_in_groups(start: Instant) -> (Machine, Vec<Action>) {
@@ -945,7 +1324,7 @@ mod tests {
     #[test]
     fn a_resumed_shutdown_continues_from_its_group() {
         let start = Instant::now();
-        let mut machine = Machine::resume_shutdown(policy(), SECOND, start);
+        let mut machine = Machine::resume_shutdown(policy(), SECOND, [], start);
 
         let later = machine.handle(joined(ClientId(3), THIRD), start + secs(1));
         let earlier = machine.handle(joined(ClientId(1), FIRST), start + secs(2));
@@ -968,7 +1347,7 @@ mod tests {
     #[test]
     fn a_resumed_shutdown_orders_clients_that_reconnect() {
         let start = Instant::now();
-        let mut machine = Machine::resume_shutdown(policy(), FIRST, start);
+        let mut machine = Machine::resume_shutdown(policy(), FIRST, [], start);
 
         let actions = machine.handle(joined(CLIENT, FIRST), start);
 
@@ -979,7 +1358,7 @@ mod tests {
     #[test]
     fn a_resumed_shutdown_waits_for_clients_to_reconnect() {
         let start = Instant::now();
-        let mut machine = Machine::resume_shutdown(policy(), FIRST, start);
+        let mut machine = Machine::resume_shutdown(policy(), FIRST, [], start);
 
         assert_eq!(machine.handle(Event::Tick, start + secs(89)), []);
         let actions = machine.handle(Event::Tick, start + secs(90));
@@ -990,7 +1369,7 @@ mod tests {
     #[test]
     fn a_resumed_shutdown_powers_off_when_its_reconnected_client_leaves() {
         let start = Instant::now();
-        let mut machine = Machine::resume_shutdown(policy(), FIRST, start);
+        let mut machine = Machine::resume_shutdown(policy(), FIRST, [], start);
         machine.handle(joined(CLIENT, FIRST), start + secs(2));
 
         let actions = machine.handle(Event::ClientLeft(CLIENT), start + secs(5));
@@ -1270,7 +1649,7 @@ mod tests {
             #[test]
             fn a_shutdown_orders_one_group_at_a_time_and_powers_off_once(steps in steps()) {
                 let start = Instant::now();
-                let mut machine = Machine::resume_shutdown(policy(), FIRST, start);
+                let mut machine = Machine::resume_shutdown(policy(), FIRST, [], start);
                 let mut now = start;
                 // Maps each connected client to its group. If that group had already finished when the
                 // client joined, the value is the group that was current at that time.

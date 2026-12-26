@@ -134,6 +134,10 @@ pub enum Invalid {
         "the client `{0}` is in a shutdown group, but `[grpc.clients]` doesn't grant it both the `read` and `shutdown` permissions"
     )]
     GroupedClientWithoutPermission(String),
+    #[error(
+        "the group `{group}` sets `on_battery_for`, so the group before it, `{previous}`, must set an equal or shorter `on_battery_for`"
+    )]
+    EarlyBeforePrevious { group: String, previous: String },
     #[error("`[mqtt]` has `password_file` but no `username`")]
     PasswordWithoutUsername,
     #[error("`{0}` in `[mqtt]` applies only to an `mqtts://` URL")]
@@ -506,6 +510,8 @@ struct ShutdownGroup {
     name: String,
     /// The normalized DNS names of the group's clients.
     clients: BTreeSet<String>,
+    /// The time on battery after which the group shuts down early.
+    on_battery_for: Option<Duration>,
 }
 
 impl ShutdownOrder {
@@ -526,7 +532,27 @@ impl ShutdownOrder {
                     return Err(Invalid::ClientInTwoGroups(client.clone()));
                 }
             }
-            ordered.push(ShutdownGroup { name, clients });
+            let on_battery_for = group.on_battery_for;
+            if on_battery_for.is_some_and(|limit| limit.is_zero()) {
+                return Err(Invalid::Zero("on_battery_for"));
+            }
+            // Each group's time must be at least as long as the time of the group before it.
+            // Otherwise the groups would shut down out of order.
+            if let (Some(limit), Some(previous)) = (on_battery_for, ordered.last())
+                && previous
+                    .on_battery_for
+                    .is_none_or(|earlier| earlier > limit)
+            {
+                return Err(Invalid::EarlyBeforePrevious {
+                    group: name,
+                    previous: previous.name.clone(),
+                });
+            }
+            ordered.push(ShutdownGroup {
+                name,
+                clients,
+                on_battery_for,
+            });
         }
 
         match groups.into_keys().next() {
@@ -551,22 +577,37 @@ impl ShutdownOrder {
 
     /// Returns the group of a client whose certificate has these DNS names. If the names are in
     /// several groups, the client shuts down with the last one, because a host that shuts down too
-    /// early can break the hosts that depend on it. A client in no group shuts down with the first.
+    /// early can break the hosts that depend on it. Returns `None` for a client in no group.
     #[must_use]
-    pub fn group_of(&self, dns_names: &[String]) -> Group {
+    pub fn group_of(&self, dns_names: &[String]) -> Option<Group> {
         let names: Vec<String> = dns_names.iter().map(|name| normalize(name)).collect();
-        let position = self
-            .0
-            .iter()
-            .rposition(|group| group.clients.iter().any(|client| names.contains(client)));
 
-        position.map_or_default(Group)
+        self.0
+            .iter()
+            .rposition(|group| group.clients.iter().any(|client| names.contains(client)))
+            .map(Group)
     }
 
-    /// Returns the name of `group`, or `None` if the config has no groups.
+    /// Returns the `on_battery_for` time of each group that shuts down early. `new` validates
+    /// that these groups come first in the order.
+    fn early(&self) -> Vec<Duration> {
+        self.0
+            .iter()
+            .map_while(|group| group.on_battery_for)
+            .collect()
+    }
+
+    /// Returns the name of `group`, or `None` if `group` is after the last group. If the
+    /// config has no groups, `name` always returns `None`.
     #[must_use]
     pub fn name(&self, group: Group) -> Option<&str> {
         self.0.get(group.0).map(|group| group.name.as_str())
+    }
+
+    /// Returns the position after the last group.
+    #[must_use]
+    pub fn after_last_group(&self) -> Group {
+        Group(self.0.len())
     }
 
     /// Returns the group called `name`.
@@ -584,6 +625,8 @@ impl ShutdownOrder {
 #[serde(deny_unknown_fields)]
 struct RawGroup {
     clients: Vec<String>,
+    #[serde(default, with = "humantime_serde")]
+    on_battery_for: Option<Duration>,
 }
 
 #[derive(Deserialize)]
@@ -637,14 +680,17 @@ impl TryFrom<RawShutdown> for Shutdown {
             (None, None) => return Err(Invalid::NoTrigger),
         };
 
+        let order = ShutdownOrder::new(raw.order, raw.groups)?;
+
         Ok(Self {
             policy: ShutdownPolicy {
                 triggers,
                 lost_on_battery_for: raw.lost_on_battery_for,
                 client_grace: raw.client_grace,
+                early: order.early(),
             },
             outlet_off_after: raw.outlet_off_after,
-            order: ShutdownOrder::new(raw.order, raw.groups)?,
+            order,
         })
     }
 }
@@ -702,6 +748,7 @@ mod tests {
                         },
                         lost_on_battery_for: secs(30),
                         client_grace: secs(90),
+                        early: Vec::new(),
                     },
                     outlet_off_after: secs(60),
                     order: ShutdownOrder::default(),
@@ -807,17 +854,16 @@ mod tests {
         let order = parse_groups(r#"["lab", "databases"]"#, LAB).unwrap();
         let group_of = |names: &[&str]| {
             let names: Vec<String> = names.iter().map(|&name| name.to_owned()).collect();
-            order.name(order.group_of(&names)).unwrap().to_owned()
+            order.group_of(&names).and_then(|group| order.name(group))
         };
 
-        assert_eq!(group_of(&["lab-1.example.internal"]), "lab");
-        assert_eq!(group_of(&["DB.example.internal"]), "databases");
-        // A client in no group shuts down with the first group.
-        assert_eq!(group_of(&["other.example.internal"]), "lab");
+        assert_eq!(group_of(&["lab-1.example.internal"]), Some("lab"));
+        assert_eq!(group_of(&["DB.example.internal"]), Some("databases"));
+        assert_eq!(group_of(&["other.example.internal"]), None);
         // A client whose names are in two groups shuts down with the later one.
         assert_eq!(
             group_of(&["db.example.internal", "lab-1.example.internal"]),
-            "databases"
+            Some("databases")
         );
     }
 
@@ -858,6 +904,49 @@ mod tests {
                     "the client `{client}` is in a shutdown group, but `[grpc.clients]` doesn't \
                      grant it both the `read` and `shutdown` permissions"
                 )
+            );
+        }
+    }
+
+    /// Parses a file whose groups have these `on_battery_for` lines, and returns the policy's early
+    /// timers.
+    fn parse_early(lab: &str, databases: &str) -> Result<Vec<Duration>, String> {
+        let groups = format!(
+            r#"
+            order = ["lab", "databases"]
+
+            [shutdown.groups.lab]
+            clients = []
+            {lab}
+
+            [shutdown.groups.databases]
+            clients = []
+            {databases}
+            "#
+        );
+
+        parse(&[UPS, SHUTDOWN, &groups])
+            .map(|config| config.shutdown.policy.early)
+            .map_err(|error| error.message().to_owned())
+    }
+
+    #[test]
+    fn the_first_groups_can_shut_down_early() {
+        let sixty = r#"on_battery_for = "60s""#;
+
+        assert_eq!(parse_early(sixty, ""), Ok(vec![secs(60)]));
+        assert_eq!(parse_early(sixty, sixty), Ok(vec![secs(60), secs(60)]));
+    }
+
+    #[test]
+    fn a_group_cannot_shut_down_before_the_group_ahead_of_it() {
+        let expected = "the group `databases` sets `on_battery_for`, so the group before it, \
+                        `lab`, must set an equal or shorter `on_battery_for`";
+
+        for lab in ["", r#"on_battery_for = "61s""#] {
+            assert_eq!(
+                parse_early(lab, r#"on_battery_for = "60s""#).unwrap_err(),
+                expected
             );
         }
     }

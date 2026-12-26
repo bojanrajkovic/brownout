@@ -20,7 +20,7 @@ use crate::grpc::service::{Channels, ClientEvent, UpsService};
 use crate::model::{Capabilities, DeviceIdentity};
 use crate::mqtt;
 use crate::policy::{
-    Action, ClientId, Event, Machine, MissingReading, ShutdownPolicy, State, Trigger,
+    Action, ClientId, Event, Group, Machine, MissingReading, ShutdownPolicy, State, Trigger,
 };
 use crate::shutdown::{Host, KillPowerFlag, StartedShutdown};
 use crate::telemetry;
@@ -196,17 +196,22 @@ fn start_machine(
     order: &ShutdownOrder,
     started: Option<StartedShutdown>,
 ) -> Machine {
-    let Some(StartedShutdown { group }) = started else {
+    let Some(started) = started else {
         return Machine::new(policy);
     };
+    let group = match &started {
+        // If the config no longer has the group, the shutdown starts again from the first group.
+        StartedShutdown::InGroup(name) => order.find(name).unwrap_or_default(),
+        StartedShutdown::AfterLastGroup => order.after_last_group(),
+        StartedShutdown::Unknown => Group::default(),
+    };
     warn!(
-        group,
+        ?started,
+        group = order.name(group),
         "resuming the shutdown that an earlier brownout process started"
     );
-    // If the config no longer has the group, the shutdown starts again from the first group.
-    let group = group.and_then(|name| order.find(&name));
 
-    Machine::resume_shutdown(policy, group.unwrap_or_default(), Instant::now())
+    Machine::resume_shutdown(policy, group, Instant::now())
 }
 
 /// Finds the shutdown group of a client that asked for shutdown orders.
@@ -215,7 +220,7 @@ fn client_joined(client: ClientId, dns_names: &[String], order: &ShutdownOrder) 
     info!(
         ?client,
         ?dns_names,
-        group = order.name(group),
+        group = group.and_then(|group| order.name(group)),
         "a client asked for shutdown orders"
     );
 
@@ -445,6 +450,51 @@ mod tests {
             shutdown_trigger(State::PoweringOff, None, started_by),
             started_by
         );
+    }
+
+    /// Resumes a shutdown that reaches the `lab` group before the `databases` group. Returns whether
+    /// a client in `databases` receives its order as soon as it reconnects.
+    fn resumed_shutdown_orders_databases(started: StartedShutdown) -> bool {
+        let shutdown: Shutdown = toml::from_str(
+            r#"
+            on_battery_for = "2m"
+            client_grace = "90s"
+            outlet_off_after = "60s"
+            order = ["lab", "databases"]
+
+            [groups.lab]
+            clients = ["lab.example.internal"]
+
+            [groups.databases]
+            clients = ["db.example.internal"]
+            "#,
+        )
+        .unwrap();
+        let mut machine = start_machine(shutdown.policy, &shutdown.order, Some(started));
+        let client = ClientId(1);
+        let joined = client_joined(client, &["db.example.internal".to_owned()], &shutdown.order);
+
+        machine.handle(joined, Instant::now()) == [Action::OrderShutdown(client)]
+    }
+
+    #[test]
+    fn a_resumed_shutdown_continues_from_the_group_it_had_reached() {
+        let in_group = |name: &str| StartedShutdown::InGroup(name.to_owned());
+
+        assert!(!resumed_shutdown_orders_databases(in_group("lab")));
+        assert!(resumed_shutdown_orders_databases(in_group("databases")));
+        assert!(resumed_shutdown_orders_databases(
+            StartedShutdown::AfterLastGroup
+        ));
+    }
+
+    #[test]
+    fn a_resumed_shutdown_starts_from_the_first_group_if_the_flag_is_damaged_or_the_group_was_removed()
+     {
+        assert!(!resumed_shutdown_orders_databases(StartedShutdown::Unknown));
+        assert!(!resumed_shutdown_orders_databases(
+            StartedShutdown::InGroup("removed".to_owned())
+        ));
     }
 
     /// A host that records each kill-power flag that the server writes.

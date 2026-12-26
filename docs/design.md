@@ -401,15 +401,44 @@ then shuts down the `databases` clients, with a new `client_grace`, and powers i
 - **A client that doesn't disconnect delays only its own group.** The server logs a warning when
   `client_grace` runs out, and doesn't wait for that client again.
 - **The server skips a group that has no connected clients.**
-- **A client in no group shuts down with the first group.**
+- **A client in no group never shuts down early.** When a trigger starts the full
+  shutdown, the client shuts down with the first group that hasn't already shut down.
 - **A client whose certificate has names in several groups shuts down with the last of them.**
   Shutting a host down too late is safer than shutting it down while other hosts still depend on it.
+
+#### Early shutdown
+
+To save battery for the more important hosts, set `on_battery_for` on a group of less important
+ones. The group shuts down after the UPS has been on battery that long, while the other hosts keep
+running:
+
+```toml
+[shutdown.groups.lab]
+clients = ["lab-1.example.internal"]
+on_battery_for = "60s"
+```
+
+- **Early shutdown follows `order`.** If a group sets `on_battery_for`, every group before it must
+  set an equal or shorter time. A group that shuts down early also waits for the group before it to
+  finish.
+- **Hosts that shut down early stay off.** A host boots by itself only when its power is cut and
+  comes back. If mains returns before the full shutdown starts, the UPS doesn't cut its outlets, so
+  you must turn those hosts on yourself.
+- **If mains returns before a group's `on_battery_for` has passed, the timer starts from zero in the
+  next outage.**
+- **A trigger can fire before a group's `on_battery_for` has passed.** The group then shuts down
+  during the full shutdown, in its `order` position. If a group is still shutting down early when
+  the trigger fires, the server waits for the rest of that group's `client_grace`.
+
+#### Validation
 
 At startup, brownout rejects a config with any of these problems:
 
 - `order` doesn't list each group exactly once.
 - A client is in two groups.
 - A client in a group lacks the `read` or `shutdown` permission in `[grpc.clients]`.
+- A group sets `on_battery_for`, and the group before it omits `on_battery_for` or sets a longer
+  time.
 
 ### State machine
 
@@ -417,6 +446,7 @@ At startup, brownout rejects a config with any of these problems:
 stateDiagram-v2
   Online --> OnBattery: on battery
   OnBattery --> Online: mains returns
+  OnBattery --> OnBattery: a group shuts down early
   OnBattery --> ShuttingDown: a trigger fires
   ShuttingDown --> ShuttingDown: the group finished, and a later group has clients
   ShuttingDown --> PoweringOff: the last group finished
@@ -493,9 +523,17 @@ sequenceDiagram
   - whether the UPS can cut its outlets
   - the group's name
 
-  If brownout restarts and finds the file, it resumes `ShuttingDown` from that group and restarts
-  the group's `client_grace`. If the config no longer has that group, the shutdown starts again from
-  the first group. Booting clears `/run`, so the file is gone when the hosts come back up.
+  If brownout restarts and finds the file, it resumes `ShuttingDown` and restarts `client_grace`.
+  The group name in the file determines where the shutdown resumes:
+
+  - If the config has the group, the shutdown resumes from that group.
+  - If the file has no group name, the shutdown resumes after the last group, because brownout had
+    already ordered every group to shut down. brownout orders each client again as soon as the
+    client reconnects.
+  - If brownout can't read the file, or the config no longer has the group, the shutdown starts again
+    from the first group.
+
+  Booting clears `/run`, so the file is gone when the hosts come back up.
 - **Late clients still receive the order.** A client can connect after the shutdown has
   reached the client's group. The server then sends `ShutdownOrder` immediately, and waits for the
   client along with the current group. If the shutdown hasn't reached the client's group, the server

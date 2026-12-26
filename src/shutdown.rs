@@ -37,8 +37,14 @@ pub struct KillPowerFlag {
     /// field, so a missing field reads as `true`.
     #[serde(default = "can_cut_outlets_by_default")]
     pub can_cut_outlets: bool,
-    /// The name of the shutdown group that the shutdown has reached. It's `None` if the
-    /// config has no groups, or if an older server wrote the flag.
+    /// The name of the shutdown group that the shutdown has reached. It's `None` in these
+    /// cases:
+    ///
+    /// - The config has no groups.
+    /// - An older server wrote the flag.
+    /// - Every group has shut down early, and the remaining clients are in no group.
+    ///
+    /// In each case, the server has already ordered every group to shut down.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
 }
@@ -158,10 +164,13 @@ pub enum KillPowerError {
 
 /// A shutdown that an earlier brownout process started and that hasn't finished.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StartedShutdown {
-    /// The name of the shutdown group that the shutdown had reached, if the kill-power flag has
-    /// one.
-    pub group: Option<String>,
+pub enum StartedShutdown {
+    /// The shutdown had reached the group with this name.
+    InGroup(String),
+    /// The earlier process had already ordered every group to shut down.
+    AfterLastGroup,
+    /// brownout can't read the kill-power flag.
+    Unknown,
 }
 
 /// What the shutdown policy does to the host that brownout runs on.
@@ -192,14 +201,16 @@ impl Host for LocalHost {
         });
 
         exists.then(|| match KillPowerFlag::read(path) {
-            Ok(flag) => StartedShutdown { group: flag.group },
+            Ok(flag) => flag
+                .group
+                .map_or(StartedShutdown::AfterLastGroup, StartedShutdown::InGroup),
             Err(error) => {
                 // The file shows that a shutdown started, even if its contents are damaged.
                 error!(
                     error = &error as &dyn std::error::Error,
                     "can't read the group from the kill-power flag"
                 );
-                StartedShutdown { group: None }
+                StartedShutdown::Unknown
             }
         })
     }
@@ -437,17 +448,21 @@ mod tests {
         });
         assert_eq!(
             host.started_shutdown(),
-            Some(StartedShutdown {
-                group: Some("databases".to_owned())
-            })
+            Some(StartedShutdown::InGroup("databases".to_owned()))
+        );
+
+        host.write_kill_power_flag(&KillPowerFlag {
+            group: None,
+            ..flag()
+        });
+        assert_eq!(
+            host.started_shutdown(),
+            Some(StartedShutdown::AfterLastGroup)
         );
 
         // A flag that brownout can't read still means that a shutdown started.
         fs::write(&host.kill_power_flag, "damaged").unwrap();
-        assert_eq!(
-            host.started_shutdown(),
-            Some(StartedShutdown { group: None })
-        );
+        assert_eq!(host.started_shutdown(), Some(StartedShutdown::Unknown));
     }
 
     fn flag() -> KillPowerFlag {

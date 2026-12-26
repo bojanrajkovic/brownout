@@ -17,7 +17,7 @@ use crate::grpc::client::{ClientTls, ReadTlsError, network_endpoint};
 use crate::grpc::proto::ups_client::UpsClient;
 use crate::grpc::proto::watch_event::Event;
 use crate::grpc::proto::{PolicyState, WatchEvent, WatchRequest};
-use crate::shutdown::Host;
+use crate::shutdown::{self, Host};
 
 /// The wait before the first attempt to reconnect.
 const MIN_RECONNECT_DELAY: Duration = Duration::from_secs(1);
@@ -155,7 +155,7 @@ pub async fn run(
                     StreamEnd::Ordered => {
                         info!("the server ordered a shutdown");
                         // `stream` stays open here, so the client disconnects from the server
-                        // only when systemd stops brownout.
+                        // only when `power_off` returns.
                         return power_off(&mut host, options).await;
                     }
                     StreamEnd::Lost(status) => {
@@ -181,12 +181,27 @@ pub async fn run(
     }
 }
 
-/// Powers the host off. Returns only if `options.stop_after_power_off` is set. Otherwise it
-/// waits until systemd stops brownout as part of the shutdown.
+/// Powers the host off. Returns immediately if `options.stop_after_power_off` is set. Otherwise,
+/// returns after systemd has asked brownout to stop and the host's other units have stopped.
 async fn power_off(host: &mut impl Host, options: Options) -> Result<(), ClientError> {
+    if options.stop_after_power_off {
+        host.power_off();
+        return Ok(());
+    }
+
+    // The handler must exist before the shutdown starts, because an unhandled SIGTERM ends the
+    // process.
+    let terminate = signal(SignalKind::terminate());
     host.power_off();
-    if !options.stop_after_power_off {
-        future::pending::<()>().await;
+    match terminate {
+        Ok(mut terminate) => {
+            terminate.recv().await;
+            shutdown::wait_for_other_units().await;
+        }
+        Err(error) => {
+            warn!(%error, "can't listen for SIGTERM, so brownout won't wait for the host's other units to stop");
+            future::pending::<()>().await;
+        }
     }
 
     Ok(())

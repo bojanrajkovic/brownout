@@ -9,12 +9,16 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::{error, info, warn};
+use zbus::OwnedObjectPath;
 
 use crate::driver::{Driver, DriverError};
 use crate::model::{Command, DeviceIdentity};
 
 /// How long to wait before asking logind again to power off.
 const POWER_OFF_RETRY: Duration = Duration::from_secs(5);
+
+/// How often a stopping client checks whether other units are still stopping.
+const STOP_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 
 /// logind's `SD_LOGIND_SKIP_INHIBITORS` flag, which makes a power-off ignore block inhibitors.
 const SKIP_INHIBITORS: u64 = 1 << 4;
@@ -244,6 +248,76 @@ fn rejects_skip_inhibitors(error: &zbus::Error) -> bool {
     )
 }
 
+/// Waits until systemd has stopped every unit except brownout and the units that stop after
+/// brownout. The client keeps its stream to the server open until this function returns.
+///
+/// If a call to systemd fails, this function logs the error and returns. The client then
+/// disconnects early, and the shutdown continues.
+pub async fn wait_for_other_units() {
+    if let Err(error) = other_units_stopped().await {
+        warn!(%error, "can't check whether other units are still stopping, so brownout stops now");
+    }
+}
+
+async fn other_units_stopped() -> zbus::Result<()> {
+    let connection = zbus::Connection::system().await?;
+    let systemd = zbus_systemd::systemd1::ManagerProxy::new(&connection).await?;
+    let own_unit = systemd.get_unit_by_pid(std::process::id()).await?;
+
+    let mut last = Vec::new();
+    let mut checks_without_jobs = 0;
+    loop {
+        let stopping = still_stopping(systemd.list_jobs().await?, &own_unit);
+        if stopping.is_empty() {
+            // After a unit stops, there's a short delay before systemd starts the stop jobs that
+            // were waiting for that unit. `stopping` can be empty during the delay, so brownout
+            // stops only when `stopping` is empty twice in a row.
+            checks_without_jobs += 1;
+            if checks_without_jobs == 2 {
+                info!("the host's other units have stopped");
+                return Ok(());
+            }
+        } else {
+            checks_without_jobs = 0;
+            if stopping != last {
+                info!(units = ?stopping, "waiting for other units to stop");
+            }
+        }
+        last = stopping;
+        tokio::time::sleep(STOP_CHECK_INTERVAL).await;
+    }
+}
+
+/// A job from systemd's `ListJobs` method. The fields are, in order:
+///
+/// 1. The job's ID.
+/// 2. The unit's name.
+/// 3. The job's type.
+/// 4. The job's state.
+/// 5. The job's path.
+/// 6. The unit's path.
+type Job = (
+    u32,
+    String,
+    String,
+    String,
+    OwnedObjectPath,
+    OwnedObjectPath,
+);
+
+/// Returns the names of the units that systemd is stopping now, except `own_unit`.
+///
+/// The result includes only running jobs. A waiting job waits for another job to finish, so when
+/// no other job is running, the remaining jobs are waiting for `own_unit` to stop.
+fn still_stopping(jobs: Vec<Job>, own_unit: &OwnedObjectPath) -> Vec<String> {
+    jobs.into_iter()
+        .filter(|(_, _, kind, state, _, unit)| {
+            kind == "stop" && state == "running" && unit != own_unit
+        })
+        .map(|(_, name, ..)| name)
+        .collect()
+}
+
 /// The host for a dry run. It logs each action instead of performing it.
 #[derive(Debug)]
 pub struct DryRunHost;
@@ -295,6 +369,34 @@ mod tests {
             "outlet_off_after = \"1m\"\ncan_cut_outlets = true\n\n[identity]\nvendor_id = 1892\nproduct_id = 1281\nmodel = \"CP1500PFCLCD\"\n"
         );
         assert!(!path.with_extension("tmp").exists());
+    }
+
+    #[test]
+    fn a_client_waits_only_for_other_units_that_are_stopping_now() {
+        let job = |name: &str, kind: &str, state: &str| {
+            let unit = format!("/org/freedesktop/systemd1/unit/{name}");
+            (
+                1,
+                name.to_owned(),
+                kind.to_owned(),
+                state.to_owned(),
+                OwnedObjectPath::try_from("/org/freedesktop/systemd1/job/1").unwrap(),
+                OwnedObjectPath::try_from(unit).unwrap(),
+            )
+        };
+        let own_unit = job("brownout", "stop", "running").5;
+
+        let units = still_stopping(
+            vec![
+                job("brownout", "stop", "running"),
+                job("app", "stop", "running"),
+                job("network", "stop", "waiting"),
+                job("poweroff", "start", "running"),
+            ],
+            &own_unit,
+        );
+
+        assert_eq!(units, ["app"]);
     }
 
     fn flag() -> KillPowerFlag {

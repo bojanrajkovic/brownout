@@ -1,8 +1,8 @@
-//! Fixes for the readings of UPSes whose reports don't follow the HID Power Device spec.
+//! Fixes for UPSes that don't follow the HID Power Device spec.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::layout::Key;
 use crate::model::DeviceIdentity;
@@ -10,15 +10,15 @@ use crate::model::DeviceIdentity;
 /// The fixes for the UPSes that match a vendor ID, and optionally a product ID and a model.
 ///
 /// A quirk can match on the model because a vendor can use one product ID for many models.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "RawQuirk")]
 pub struct Quirk {
     pub vendor_id: u16,
     pub product_id: Option<u16>,
     /// A quirk with a model matches only a UPS that reports exactly this model string.
     pub model: Option<String>,
-    /// At most one fix for each value. A `[[quirk]]` entry with an empty list overrides an
-    /// equally specific built-in quirk, so brownout applies no fixes to that UPS.
+    /// At most one fix for each value. A `[[quirk]]` entry with an empty list turns off an
+    /// equally specific built-in quirk.
     pub fixes: Vec<Fix>,
 }
 
@@ -71,8 +71,8 @@ impl Quirk {
     }
 }
 
-/// One correction that a quirk applies to a UPS's readings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+/// One correction that a quirk applies to a UPS's readings or commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "fix", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Fix {
     /// Multiplies a voltage by `factor`, for a UPS whose descriptor specifies the wrong scale.
@@ -84,6 +84,9 @@ pub enum Fix {
     /// them and then ignores them. With the fix, the outlet command fails as unsupported. Without
     /// it, the command succeeds and the UPS keeps its outlets on.
     NoOutletControl,
+    /// Sends a startup delay of zero with the outlet command, for a UPS that restores its outlets
+    /// when a startup delay above zero ends, even while it's on battery.
+    ZeroStartupDelay,
 }
 
 impl Fix {
@@ -93,12 +96,13 @@ impl Fix {
             Self::Scale { value, .. } => value.key(),
             Self::ZeroRuntimeIsUnknown => Key::RunTimeToEmpty,
             Self::NoOutletControl => Key::DelayBeforeShutdown,
+            Self::ZeroStartupDelay => Key::DelayBeforeStartup,
         }
     }
 }
 
 /// A voltage that a UPS reports.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Voltage {
     BatteryVoltage,
@@ -121,7 +125,7 @@ impl Voltage {
 }
 
 /// A finite number above zero that a `scale` fix multiplies a reading by.
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "f64")]
 pub struct Factor(f64);
 
@@ -156,6 +160,15 @@ impl TryFrom<f64> for Factor {
 /// Each quirk has a test that reads recorded reports from the UPS it matches.
 fn built_in() -> Vec<Quirk> {
     vec![
+        // This entry matches every CyberPower UPS, because several models, such as the
+        // CP1500PFCRM2U, restore their outlets when the startup delay ends, even while they're on
+        // battery.
+        Quirk {
+            vendor_id: 0x0764,
+            product_id: None,
+            model: None,
+            fixes: vec![Fix::ZeroStartupDelay],
+        },
         // Goldenmate UPS-1500VA-10BKW01-UG. Other UPSes may share its generic product ID or its
         // generic model string, so the entry matches on both.
         Quirk {
@@ -168,8 +181,8 @@ fn built_in() -> Vec<Quirk> {
 }
 
 /// Returns the built-in quirks followed by `configured`, which are the `[[quirk]]` entries of the
-/// config file. When two entries are equally specific, [`select`] returns the later entry's
-/// fixes, so a configured entry overrides a built-in entry.
+/// config file. When two entries are equally specific, [`select`] uses only the later one, so a
+/// configured entry replaces a built-in entry.
 #[must_use]
 pub fn table(configured: &[Quirk]) -> Vec<Quirk> {
     let mut table = built_in();
@@ -178,17 +191,25 @@ pub fn table(configured: &[Quirk]) -> Vec<Quirk> {
     table
 }
 
-/// Returns the fixes of the most specific entry that matches the UPS. If several entries are
-/// equally specific, the last one applies. The fixes of the other matching entries don't apply.
-/// Returns an empty slice unless an entry matches the UPS.
+/// Returns the combined fixes of the entries that match the UPS. If two entries fix the same
+/// value, the fix of the more specific entry applies. If several entries are equally specific,
+/// only the last one applies.
 #[must_use]
-pub fn select<'a>(table: &'a [Quirk], identity: &DeviceIdentity) -> &'a [Fix] {
-    table
+pub fn select(table: &[Quirk], identity: &DeviceIdentity) -> Vec<Fix> {
+    // Collecting into a map keeps only the last of several equally specific entries.
+    let by_specificity: BTreeMap<_, _> = table
         .iter()
         .filter_map(|quirk| Some((quirk.specificity(identity)?, quirk)))
-        // `max_by_key` returns the last of several equal entries.
-        .max_by_key(|(specificity, _)| *specificity)
-        .map_or(&[], |(_, quirk)| &quirk.fixes)
+        .collect();
+    // The entries are sorted from least to most specific, so a fix from a more specific entry
+    // replaces a fix for the same value from a less specific entry.
+    let by_value: BTreeMap<Key, Fix> = by_specificity
+        .into_values()
+        .flat_map(|quirk| &quirk.fixes)
+        .map(|fix| (fix.key(), *fix))
+        .collect();
+
+    by_value.into_values().collect()
 }
 
 #[cfg(test)]
@@ -221,7 +242,18 @@ mod tests {
     }
 
     #[test]
-    fn the_most_specific_entry_applies_wherever_it_is_in_the_table() {
+    fn a_vendor_entry_and_a_model_entry_that_fix_different_values_both_apply() {
+        let model = quirk(None, Some("CP1500PFCLCD"), 1.5);
+
+        let fixes = select(&table(&[model]), &identity());
+
+        assert_eq!(fixes.len(), 2);
+        assert!(fixes.contains(&Fix::ZeroStartupDelay));
+        assert!(fixes.contains(&scale(1.5)[0]));
+    }
+
+    #[test]
+    fn the_most_specific_fix_for_a_value_applies_wherever_it_is_in_the_table() {
         let vendor = quirk(None, None, 2.0);
         let product = quirk(Some(0x0501), None, 3.0);
         let model = quirk(Some(0x0501), Some("CP1500PFCLCD"), 4.0);

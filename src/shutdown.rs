@@ -11,6 +11,7 @@ use thiserror::Error;
 use tracing::{error, info, warn};
 use zbus::OwnedObjectPath;
 
+use crate::driver::hid::quirk::Quirk;
 use crate::driver::{Driver, DriverError};
 use crate::model::{Command, DeviceIdentity};
 
@@ -50,6 +51,10 @@ pub struct KillPowerFlag {
     /// The names of the groups that the server ordered to shut down early.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ordered_early: Vec<String>,
+    /// The `[[quirk]]` entries of the server's config file. `kill-power` adds them to the built-in
+    /// quirks, so it applies the same fixes as the server without reading the config file.
+    #[serde(default, rename = "quirk", skip_serializing_if = "Vec::is_empty")]
+    pub quirks: Vec<Quirk>,
 }
 
 fn can_cut_outlets_by_default() -> bool {
@@ -407,6 +412,7 @@ mod tests {
             can_cut_outlets: true,
             group: None,
             ordered_early: Vec::new(),
+            quirks: Vec::new(),
         };
 
         flag.write(&path).unwrap();
@@ -488,6 +494,7 @@ mod tests {
             can_cut_outlets: true,
             group: None,
             ordered_early: Vec::new(),
+            quirks: Vec::new(),
         }
     }
 
@@ -518,9 +525,27 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("killpower");
 
-        flag().write(&path).unwrap();
+        let quirks = [
+            r#"
+            vendor_id = 0x0764
+            model = "CP1500PFCLCD"
+            fixes = [
+                { fix = "scale", value = "battery_voltage", factor = 1.5 },
+                { fix = "zero_startup_delay" },
+            ]
+            "#,
+            "vendor_id = 0x0764
+            fixes = []",
+        ]
+        .map(|quirk| toml::from_str(quirk).unwrap());
+        let flag = KillPowerFlag {
+            quirks: quirks.to_vec(),
+            ..flag()
+        };
 
-        assert_eq!(KillPowerFlag::read(&path).unwrap(), flag());
+        flag.write(&path).unwrap();
+
+        assert_eq!(KillPowerFlag::read(&path).unwrap(), flag);
     }
 
     #[test]

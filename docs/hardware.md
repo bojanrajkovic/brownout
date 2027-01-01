@@ -5,11 +5,12 @@ brownout supports only the USB UPS models that it has a dump of. To add yours, f
 
 | UPS | USB ID | Model string | Built-in fixes | Cuts its outlets |
 | --- | --- | --- | --- | --- |
-| CyberPower CP1500PFCLCD | 0764:0501 | `CP1500PFCLCD` | None | Untested |
-| CyberPower CP1500PFCRM2U | 0764:0601 | `CP1500PFCRM2U` | None | Yes |
+| CyberPower CP1500PFCLCD | 0764:0501 | `CP1500PFCLCD` | `zero_startup_delay` | Untested |
+| CyberPower CP1500PFCRM2U | 0764:0601 | `CP1500PFCRM2U` | `zero_startup_delay` | Yes |
 | Goldenmate UPS-1500VA-10BKW01-UG | 06da:ffff | `Smart-Battery` | `zero_runtime_is_unknown`, `no_outlet_control` | No |
 
-A quirk matches on the model string that the UPS reports over USB. The
+The CyberPower fix applies to every UPS with vendor ID 0764. The Goldenmate fixes apply only to a
+UPS that also reports the product ID and model string in the table. The
 [Quirks section of the design doc](design.md#quirks) explains each fix and how to override a
 built-in quirk.
 
@@ -37,9 +38,23 @@ CP1500PFCLCD, it reports its real power, so brownout uses the measured value ins
 it from the load.
 
 The UPS counts its outlet delays in steps of 60 seconds, like the CP1500PFCLCD. After brownout sends
-the outlet command, the front panel counts down until the UPS turns the outlets off. If mains power
-is present, the panel then counts down the startup delay, and the UPS turns the outlets back on
-without a button press.
+the outlet command, the front panel counts down until the UPS turns the outlets off. What happens
+next depends on the power source and the startup delay. In these tests, the shutdown delay was one
+minute:
+
+| Startup delay | Outlets cut on battery | Outlets cut on mains |
+| --- | --- | --- |
+| Zero, which brownout sends | Stay off until mains returns | Back on after about 12 seconds |
+| 2 minutes | Back on after about a minute, still on battery | Back on after about a minute |
+| Not set | Not tested | Stay off |
+
+The outlets come back on without a button press, except after the UPS cuts them on mains with no
+startup delay set.
+
+If the UPS cuts its outlets on battery with a startup delay of zero, it switches itself off about a
+minute later and disconnects from USB. It starts again when mains returns. If the UPS cuts its
+outlets on mains, it stays connected and still reports mains power. Only the output voltage and the
+load, which are both zero, show that the outlets are off.
 
 When mains power returns, the UPS reports for 2 or 3 seconds that it's on mains power but its
 battery is discharging. Then it reports that the battery is charging. The UPS's runtime estimate

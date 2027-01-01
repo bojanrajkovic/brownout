@@ -365,6 +365,8 @@ pub struct Layout {
     factors: BTreeMap<Key, f64>,
     /// The values that a quirk turns into a missing reading when they're zero.
     zero_is_unknown: BTreeSet<Key>,
+    /// Whether a quirk sets the startup delay to zero.
+    pub(super) zero_startup_delay: bool,
 }
 
 impl Layout {
@@ -412,10 +414,11 @@ impl Layout {
             lengths,
             factors: BTreeMap::new(),
             zero_is_unknown: BTreeSet::new(),
+            zero_startup_delay: false,
         })
     }
 
-    /// Returns a layout that applies a quirk's `fixes` to the values it reads and writes.
+    /// Returns a layout that applies `fixes` to the values it reads and writes.
     #[must_use]
     pub fn with_fixes(mut self, fixes: &[Fix]) -> Self {
         for fix in fixes {
@@ -430,6 +433,7 @@ impl Layout {
                     self.items.remove(&Key::DelayBeforeShutdown);
                     self.items.remove(&Key::DelayBeforeStartup);
                 }
+                Fix::ZeroStartupDelay => self.zero_startup_delay = true,
             }
         }
 

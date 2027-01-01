@@ -18,7 +18,8 @@ pub mod quirk;
 mod testing;
 pub mod usb;
 
-/// The shortest time that a UPS with mains power keeps the outlets off before it restores them.
+/// The shortest time that a UPS with mains power keeps the outlets off before it restores them,
+/// unless a quirk sets the startup delay to zero.
 ///
 /// The outlets must stay off for long enough that each host's power supply drains. A host then
 /// detects that power was lost and restored, and it starts if its firmware is set to power on
@@ -55,8 +56,8 @@ pub struct HidDriver<T> {
 
 impl<T: Transport> HidDriver<T> {
     /// Builds a driver for the device that `transport` exchanges reports with. `descriptor` is the
-    /// device's report descriptor. The driver applies the fixes of the entry in `quirks` that
-    /// matches the device.
+    /// device's report descriptor. The driver applies the fixes of the entries in `quirks`
+    /// that match the device.
     ///
     /// # Errors
     ///
@@ -70,10 +71,10 @@ impl<T: Transport> HidDriver<T> {
     ) -> Result<Self, DriverError> {
         let fixes = quirk::select(quirks, &identity);
         if !fixes.is_empty() {
-            info!(ups = %identity, ?fixes, "applying a quirk to the UPS's readings");
+            info!(ups = %identity, ?fixes, "applying quirk fixes to the UPS");
         }
 
-        let layout = Layout::parse(descriptor)?.with_fixes(fixes);
+        let layout = Layout::parse(descriptor)?.with_fixes(&fixes);
 
         Ok(Self {
             capabilities: layout.capabilities(&Reports::new()),
@@ -145,7 +146,12 @@ impl<T: Transport> Driver for HidDriver<T> {
         if key == Key::DelayBeforeShutdown {
             // The driver sets the startup delay first, because the shutdown delay starts the
             // countdown as soon as the UPS receives it.
-            self.set_startup_delay(written + OUTLETS_OFF_FOR.as_secs_f64(), &mut report)?;
+            let startup_delay = if self.layout.zero_startup_delay {
+                0.0
+            } else {
+                written + OUTLETS_OFF_FOR.as_secs_f64()
+            };
+            self.set_startup_delay(startup_delay, &mut report)?;
         }
 
         self.transport.send_feature_report(&report)?;
@@ -163,7 +169,7 @@ impl<T: Transport> HidDriver<T> {
     /// for it. `shutdown` is the report that the caller sends next to start the shutdown delay.
     ///
     /// Some UPSes leave the outlets off when mains power returns before the UPS cuts them. With
-    /// a startup delay set, the UPS restores them in that case too.
+    /// the startup delay that this method sets, the UPS restores them in that case too.
     ///
     /// # Errors
     ///
@@ -176,8 +182,8 @@ impl<T: Transport> HidDriver<T> {
                 warn!(
                     ups = %self.identity,
                     %error,
-                    "can't set the UPS's startup delay, so the outlets may stay off after mains \
-                     power returns"
+                    "can't set the UPS's startup delay, so the outlets may come back on while the \
+                     UPS is on battery, or stay off after mains power returns"
                 );
                 Ok(())
             }
@@ -372,9 +378,9 @@ mod tests {
             })
             .unwrap();
 
-        // The descriptor's physical range makes one step of each field 60 seconds. The startup
-        // delay in report 0x16 is a minute longer than the shutdown delay in report 0x15.
-        assert_eq!(driver.transport.sent, [[0x16, 3, 0], [0x15, 2, 0]]);
+        // The descriptor's physical range makes one step of each field 60 seconds. Report 0x16
+        // contains the startup delay, and report 0x15 contains the shutdown delay.
+        assert_eq!(driver.transport.sent, [[0x16, 0, 0], [0x15, 2, 0]]);
     }
 
     /// Builds a driver that reads the CP1500PFCRM2U reports recorded in
@@ -470,9 +476,8 @@ mod tests {
             })
             .unwrap();
 
-        // Like the CP1500PFCLCD, this UPS counts each delay in steps of 60 seconds, and the startup
-        // delay is a minute longer than the shutdown delay.
-        assert_eq!(driver.transport.sent, [[0x16, 2, 0], [0x15, 1, 0]]);
+        // Like the CP1500PFCLCD, this UPS counts each delay in steps of 60 seconds.
+        assert_eq!(driver.transport.sent, [[0x16, 0, 0], [0x15, 1, 0]]);
     }
 
     #[test]
@@ -505,12 +510,20 @@ mod tests {
 
         // Rounding to the nearest step would send zero, and a delay of zero cuts the power at
         // once.
-        assert_eq!(driver.transport.sent, [[0x16, 2, 0], [0x15, 1, 0]]);
+        assert_eq!(driver.transport.sent, [[0x16, 0, 0], [0x15, 1, 0]]);
     }
 
     #[test]
     fn a_shutdown_command_sends_the_shutdown_delay_when_the_ups_rejects_the_startup_delay() {
-        let mut driver = cp1500pfclcd(&[]);
+        // This entry turns off the built-in CyberPower quirk, so the startup delay is a minute
+        // longer than the shutdown delay.
+        let no_fixes = Quirk {
+            vendor_id: 0x0764,
+            product_id: None,
+            model: None,
+            fixes: Vec::new(),
+        };
+        let mut driver = cp1500pfclcd(&[no_fixes]);
 
         // Each field's maximum is 32,767 minutes, so the startup delay of 32,768 minutes is out
         // of range.

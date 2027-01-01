@@ -179,9 +179,8 @@ fn kill_power(flag: &Path) -> anyhow::Result<()> {
         );
         return Ok(());
     }
-    // The server applied the quirks before it wrote the flag, and the flag records whether the
-    // UPS accepts the command. `kill-power` opens the UPS without the quirks.
-    let open = || usb::find()?.into_driver(&[]);
+    let quirks = quirk::table(&flag.quirks);
+    let open = || usb::find()?.into_driver(&quirks);
 
     shutdown::kill_power(&flag, open, KILL_POWER_RETRY, KILL_POWER_GIVE_UP_AFTER)
         .context("can't send the outlet command")?;

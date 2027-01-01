@@ -41,8 +41,8 @@ pub struct Device {
 }
 
 impl Device {
-    /// Builds the driver that reads this UPS, with the fixes of the entry in `quirks` that
-    /// matches it.
+    /// Builds the driver that reads this UPS, with the fixes of the entries in `quirks`
+    /// that match it.
     ///
     /// # Errors
     ///

@@ -235,14 +235,18 @@ the host detects that power was lost and restored. If the UPS rejects the startu
 driver logs a warning and still sends the shutdown delay. `kill-power` retries after a USB error
 on either write.
 
+The spec says that a UPS on battery waits for mains power before it restores the outlets, even if
+the startup delay has ended. The `zero_startup_delay` [fix](#quirks) is for a UPS that doesn't
+wait.
+
 The UPS counts the outlet delay in steps, and the descriptor gives the length of one step. The
 driver converts the delay to steps and rounds up. If it rounded to the nearest step, a UPS with a
 one-minute step would read a 20-second delay as zero and cut the power at once.
 
 ### Quirks
 
-Some UPSes report values that don't follow the spec. A quirk lists the fixes for the UPSes that it
-matches:
+Some UPSes report values or carry out commands in ways that don't follow the spec. A quirk lists
+the fixes for the UPSes that it matches:
 
 ```toml
 [[quirk]]
@@ -256,19 +260,22 @@ A quirk matches a UPS by vendor ID and, optionally, by product ID and model. A v
 product ID for many models, so a quirk can also match on the model. CyberPower, for example, uses
 0764:0501 for many of its UPSes.
 
-brownout applies the fixes of the most specific quirk that matches, and only of that quirk. A
-quirk with a model is more specific than a quirk with only a product ID. A quirk has at most one
-fix for each value. Quirks apply to the HID driver, and the simulator ignores them.
+brownout combines the fixes of every quirk that matches. For example, it can apply one fix from a
+quirk for the whole vendor and another from a quirk for the model. When two quirks fix the same
+value, the more specific quirk's fix applies. A quirk with a model is more specific than a quirk
+with only a product ID, and a quirk with only a vendor ID is the least specific. A quirk has at most
+one fix for each value. Quirks apply to the HID driver, and the simulator ignores them.
 
-brownout has a built-in table of quirks. Each built-in quirk has a test that reads recorded
-reports from the UPS it matches. brownout adds the `[[quirk]]` entries in a server config file to
-the table, so you can fix a new UPS's readings without waiting for a release. When a `[[quirk]]`
-entry and a built-in quirk are equally specific, the `[[quirk]]` entry applies.
+brownout has a built-in table of quirks. Each built-in quirk has a test that uses recorded reports
+from a UPS that it matches. brownout adds the `[[quirk]]` entries in a server config file to the
+table, so you can add a fix for a new UPS without waiting for a release. When a `[[quirk]]` entry
+and a built-in quirk are equally specific, the `[[quirk]]` entry replaces the built-in quirk.
 
 A built-in quirk can also match a UPS that it wasn't written for, because some vendors reuse
 generic IDs and model strings. If a built-in quirk gives wrong results for your UPS, add a
-`[[quirk]]` entry that has the same vendor ID, product ID, and model, and list the fixes that your
-UPS needs. If your UPS works correctly without fixes, leave the list empty:
+`[[quirk]]` entry to replace it. Copy the built-in quirk's `vendor_id`, `product_id`, and `model`,
+and omit any that it doesn't set. Then list the fixes that your UPS needs. To turn the built-in
+quirk off, leave the list empty:
 
 ```toml
 [[quirk]]
@@ -285,6 +292,7 @@ The `Fix` enum lists the fixes:
 | `scale` | `value`, `factor` | Multiplies a voltage by `factor`, which must be above zero |
 | `zero_runtime_is_unknown` | | Treats a runtime of zero as missing |
 | `no_outlet_control` | | Drops the shutdown and startup delays, so the outlet command fails as unsupported |
+| `zero_startup_delay` | | Sends a startup delay of zero with the outlet command |
 
 Add a `Fix` variant when a real UPS needs a fix that the enum doesn't have. For `scale`, `value`
 is `battery_voltage`, `input_voltage`, `output_voltage`, `low_transfer_voltage`, or
@@ -302,6 +310,17 @@ Without the fix, `kill-power` reports that the UPS will cut its outlets, but the
 With the fix, the server logs a warning the first time it reads the UPS, and `kill-power` skips
 the command. Either way, a host whose firmware powers it on after a power loss stays off if mains
 returns before the battery runs out, because its power supply never lost power.
+
+`zero_startup_delay` is for a UPS that restores its outlets when the startup delay ends, even while
+it's on battery. Without the fix, the hosts boot during the power cut, and they can lose power when
+the battery runs out. brownout applies the fix to every CyberPower UPS. With a startup delay of
+zero, a CP1500PFCRM2U keeps its outlets off until mains returns. If mains returns before the cut,
+the UPS still cuts the outlets and restores them about 12 seconds later.
+
+Use `zero_startup_delay` only on a UPS that you've tested, both on battery and with mains power
+present at the cut. The spec says that a startup delay of zero starts the output immediately, and
+that command does nothing while the outlets are still on. A UPS that follows the spec can then leave
+the outlets off if mains returns before the cut.
 
 ### Simulator
 
@@ -524,6 +543,7 @@ sequenceDiagram
   - whether the UPS can cut its outlets
   - the group's name
   - the names of the groups that shut down early
+  - the config file's `[[quirk]]` entries
 
   If brownout restarts and finds the file, it resumes `ShuttingDown`. `client_grace` restarts for
   the current group and, at the same time, for every group that shut down early.
@@ -547,8 +567,8 @@ sequenceDiagram
   filesystem available to hooks. If the flag file exists, the hook runs
   `brownout kill-power --flag /run/brownout/killpower`. That command needs only the flag file and
   the USB device, so it works without D-Bus or the TOML file. `kill-power` skips the command when
-  the flag says that the UPS can't cut its outlets. The server sets that value after it applies
-  the quirks, so `kill-power` doesn't need the TOML file to know about them.
+  the flag says that the UPS can't cut its outlets. Otherwise, it applies the built-in quirks and
+  the flag's `[[quirk]]` entries, so it applies the same fixes as the server.
 - **brownout retries failed steps.** It repeats the `PowerOff` call every few seconds until logind
   accepts it. `kill-power` sends the outlet command again 2 seconds after an attempt fails. It
   gives up after a minute, because systemd ends a shutdown hook after 90 seconds. It retries only

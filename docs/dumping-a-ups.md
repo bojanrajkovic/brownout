@@ -154,9 +154,9 @@ fixes = [{ fix = "scale", value = "battery_voltage", factor = 1.5 }]
 sudo brownout probe --config ./test.toml
 ```
 
-`probe` logs "applying a quirk to the UPS's readings" when an entry matches. If that message is
-missing, check `vendor_id`, `product_id`, and `model` against the `Model:` line of the output.
-`model` must exactly equal the model string that the UPS reports. The
+`probe` logs "applying quirk fixes to the UPS" with a list of the fixes, including any built-in
+ones. If your fix isn't in the list, check `vendor_id`, `product_id`, and `model` against the
+`Model:` line of the output. `model` must exactly equal the model string that the UPS reports. The
 [Quirks section of the design doc](design.md#quirks) lists the fixes.
 
 If a value is missing, or wrong in another way, the driver needs a change. Open an issue with the

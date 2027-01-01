@@ -162,6 +162,7 @@ pub async fn run(
                     capabilities.get(),
                     shutdown_order.name(group),
                     shutdown_order.names(machine.ordered_early()),
+                    &config.quirks,
                 ),
                 Action::OrderShutdown(client) => {
                     info!(?client, "ordering a client to shut down");
@@ -360,6 +361,7 @@ fn write_kill_power_flag(
     capabilities: Option<&Capabilities>,
     group: Option<&str>,
     ordered_early: Vec<String>,
+    quirks: &[Quirk],
 ) {
     let Some(identity) = identity else {
         // A resumed shutdown can reach another group before the first reading. The flag from the
@@ -377,6 +379,7 @@ fn write_kill_power_flag(
         can_cut_outlets: capabilities.is_none_or(|capabilities| capabilities.can_cut_outlets),
         group: group.map(str::to_owned),
         ordered_early,
+        quirks: quirks.to_vec(),
     });
 }
 
@@ -551,6 +554,12 @@ mod tests {
             can_cut_outlets: false,
             reports_runtime: true,
         };
+        let quirks = [Quirk {
+            vendor_id: 0x06DA,
+            product_id: None,
+            model: None,
+            fixes: vec![quirk::Fix::NoOutletControl],
+        }];
 
         write_kill_power_flag(
             &mut host,
@@ -559,6 +568,7 @@ mod tests {
             Some(&capabilities),
             Some("databases"),
             vec!["lab".to_owned()],
+            &quirks,
         );
 
         assert_eq!(
@@ -569,6 +579,7 @@ mod tests {
                 can_cut_outlets: false,
                 group: Some("databases".to_owned()),
                 ordered_early: vec!["lab".to_owned()],
+                quirks: quirks.to_vec(),
             }]
         );
     }
